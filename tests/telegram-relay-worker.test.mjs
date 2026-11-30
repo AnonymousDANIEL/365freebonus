@@ -2709,6 +2709,18 @@ test('target verification distinguishes transient member API failure from denied
   await poll();assert.match(state().last_error,/暂时无法验证/);assert.doesNotMatch(state().last_error,/管理员/);
 });
 
+test('transient target verification keeps the current readiness window and retries before it expires',async()=>{
+  configure();await poll(now);const initialReadyUntil=state().ready_until;
+  telegram.onRequest=(method)=>method==='getChatMember'?{ok:false,code:502,retryAfter:0}:undefined;
+  await poll(now+50_000);
+  assert.equal(state().ready_until,initialReadyUntil);
+  assert.equal(state().next_poll_at,now+60_000);
+  assert.equal(relay.relayStatus(getSqlite()).ready,true);
+  telegram.onRequest=null;await poll(now+60_000);
+  assert.equal(relay.relayStatus(getSqlite()).ready,true);
+  assert.ok(state().ready_until>initialReadyUntil);
+});
+
 test('only a matching live personal observation can reauthorize a historical sent caption', async t => {
   await configureAccount(t);
   const input = accountPhoto();

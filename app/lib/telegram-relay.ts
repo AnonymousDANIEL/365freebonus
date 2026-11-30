@@ -35,6 +35,7 @@ type SendClaim = { settings: RelaySettings; targetChatId: number; job: RelayJob 
 type CaptionEditClaim = SendClaim;
 const LEASE_MS = 60_000;
 const VERIFY_MS = 60_000;
+const TRANSIENT_VERIFY_RETRY_MS = 10_000;
 const WORKER_TICK_MS = 1000;
 const TARGET_CHECK_MS = 50_000;
 const SEND_MS = 3_000;
@@ -362,8 +363,10 @@ function report(error: string) {
 function failPoll(db: DatabaseSync, claim: PollClaim, now: number, error: string, delay = VERIFY_MS) {
   if (currentClaim(db, claim, now)) {
     const previous = state(db);
-    db.prepare(`UPDATE telegram_relay_state SET ready_until=0,next_poll_at=?,last_error=?,bot_updates_drained_at=0 WHERE id='primary' AND poll_lease_id=?`)
-      .run(Math.min(Number.MAX_SAFE_INTEGER, now + delay), error, claim.leaseId);
+    const transient = error === TEMP_ERROR;
+    db.prepare(`UPDATE telegram_relay_state SET ready_until=CASE WHEN ? THEN ready_until ELSE 0 END,
+      next_poll_at=?,last_error=?,bot_updates_drained_at=0 WHERE id='primary' AND poll_lease_id=?`)
+      .run(Number(transient), Math.min(Number.MAX_SAFE_INTEGER, now + (transient ? TRANSIENT_VERIFY_RETRY_MS : delay)), error, claim.leaseId);
     if (previous.last_error !== error) report(error);
   }
   finishPoll(db, claim);
