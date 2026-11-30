@@ -12,7 +12,7 @@ const actionInput = z.discriminatedUnion("action", [
   z.object({ action: z.literal("password"), password: z.string().min(1).max(256) }).strict(),
   z.object({ action: z.literal("refresh") }).strict(),
   z.object({ action: z.literal("select"), channelIds: z.array(z.string().regex(/^-100\d{1,13}$/)).max(500)
-    .refine(ids => new Set(ids).size === ids.length) }).strict(),
+    .refine(ids => new Set(ids).size === ids.length), expectedSelectionRevision: z.number().int().nonnegative().optional() }).strict(),
   z.object({ action: z.literal("disconnect") }).strict(),
 ]);
 

@@ -60,7 +60,7 @@ export function relayCaptionWatchStatus(db: DatabaseSync, now = Date.now()) {
   } | undefined : undefined;
   const accountScope = hasAccount ? `EXISTS(SELECT 1 FROM telegram_personal_account a,telegram_personal_sources s
     WHERE a.id='primary' AND a.generation=o.account_generation
-    AND s.chat_id=o.source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0 AND s.selected_at<=o.queued_at
+    AND s.chat_id=o.source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0 AND s.selected_at=o.source_selected_at
     AND EXISTS(SELECT 1 FROM telegram_personal_source_posts w WHERE w.source_chat_id=o.source_chat_id
       AND w.source_message_id=o.source_message_id AND w.account_generation=o.account_generation
       AND w.relay_revision=o.revision AND w.selected_at=s.selected_at))` : "0";
@@ -79,8 +79,7 @@ export function relayCaptionWatchStatus(db: DatabaseSync, now = Date.now()) {
     FROM telegram_relay_outbox o LEFT JOIN telegram_relay_source_edits e
       ON e.outbox_id=o.id AND e.source_version=o.source_version
     WHERE o.revision=? AND o.status='sent' AND o.message_id>0
-      AND (o.origin<>'bot' OR o.source_content_hash<>'invalid:source_inactive')
-      AND (o.origin<>'account' OR ${accountScope})
+      AND o.origin='account' AND o.source_selected_at>0 AND ${accountScope}
       ${windowed ? `AND EXISTS(SELECT 1 FROM telegram_relay_caption_watch_windows w
         WHERE w.relay_revision=o.revision AND w.outbox_id=o.id AND w.source_version=o.source_version
           AND w.target_chat_id=(SELECT target_chat_id FROM telegram_relay_state WHERE id='primary')

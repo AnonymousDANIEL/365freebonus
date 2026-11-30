@@ -38,7 +38,7 @@ test.after(() => {
   rmSync(fixture, { recursive: true, force: true });
 });
 
-test('v25 join-gate migration preserves every old table, credentials, PIN, sessions, cursors, queues and daily identities', () => {
+test('v25 upgrade preserves join-gate data, credentials, sessions, cursors and daily identities while retiring old bot media', () => {
   const db = getSqlite();
   for (const name of gateTables) db.exec(`DROP TABLE "${name}"`);
   db.exec(`
@@ -87,9 +87,11 @@ test('v25 join-gate migration preserves every old table, credentials, PIN, sessi
   `);
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(row => row.name);
   const before = snapshot(db, tables);
+  const oldPending = before.find(table => table.name === 'telegram_relay_outbox').rows.find(row => row.id === 711);
+  Object.assign(oldPending, {status: 'cancelled', media_bytes: null});
   closeDatabase();
   const migrated = getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 40);
   assert.deepEqual(snapshot(migrated, tables), before);
   for (const name of gateTables) {
     assert.ok(migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
@@ -112,7 +114,7 @@ test('reopening or replaying the additive migration never clears persisted gate 
   const before = snapshot(db, gateTables);
   closeDatabase();
   const migrated = getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 40);
   assert.deepEqual(snapshot(migrated, gateTables), before);
   closeDatabase();
   assert.deepEqual(snapshot(getSqlite(), gateTables), before);

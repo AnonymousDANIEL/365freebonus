@@ -26,7 +26,7 @@ class Box {constructor(value={}){Object.assign(this,value);this.className=this.c
 class User extends Box {} class Username extends Box {} class Channel extends Box {} class Photo extends Box {} class Document extends Box {}
 class MessageMediaPhoto extends Box {} class MessageMediaDocument extends Box {} class DocumentAttributeAnimated extends Box {} class DocumentAttributeVideo extends Box {}
 class Message extends Box {get photo(){return this.media?.photo;}get document(){return this.media?.document;}}
-class InputPeerChannel extends Box {} class PeerChannel extends Box {} class ReplyInlineMarkup extends Box {} class InlineButtonTypeUrl extends Box {}
+class InputPeerChannel extends Box {} class PeerChannel extends Box {} class PeerUser extends Box {} class ReplyInlineMarkup extends Box {} class InlineButtonTypeUrl extends Box {}
 class KeyboardInlineButton extends Box {} class KeyboardInlineButtonRow extends Box {} class InlineButtonTypeCallback extends Box {}
 class MessageEntityCustomEmoji extends Box {} class MessageEntityBold extends Box {} class MessageEntityItalic extends Box {}
 class MessageEntityUnderline extends Box {} class MessageEntityStrike extends Box {} class MessageEntitySpoiler extends Box {}
@@ -35,7 +35,7 @@ class MessageEntityFormattedDate extends Box {} class MessageEntityTextUrl exten
 class MessageEntityHashtag extends Box {} class MessageEntityCashtag extends Box {} class MessageEntityBotCommand extends Box {}
 class MessageEntityUnknown extends Box {}
 class Authorization extends Box {} class SignIn extends Box {} class LogOut extends Box {} class GetAdminedBots extends Box {} class EditMessage extends Box {}
-exports.Api={User,Username,Channel,Photo,Document,MessageMediaPhoto,MessageMediaDocument,DocumentAttributeAnimated,DocumentAttributeVideo,Message,InputPeerChannel,PeerChannel,ReplyInlineMarkup,InlineButtonTypeUrl,KeyboardInlineButton,KeyboardInlineButtonRow,InlineButtonTypeCallback,
+exports.Api={User,Username,Channel,Photo,Document,MessageMediaPhoto,MessageMediaDocument,DocumentAttributeAnimated,DocumentAttributeVideo,Message,InputPeerChannel,PeerChannel,PeerUser,ReplyInlineMarkup,InlineButtonTypeUrl,KeyboardInlineButton,KeyboardInlineButtonRow,InlineButtonTypeCallback,
 MessageEntityCustomEmoji,MessageEntityBold,MessageEntityItalic,MessageEntityUnderline,MessageEntityStrike,MessageEntitySpoiler,MessageEntityCode,MessageEntityPre,MessageEntityBlockquote,MessageEntityFormattedDate,MessageEntityTextUrl,MessageEntityUrl,MessageEntityMentionName,MessageEntityHashtag,MessageEntityCashtag,MessageEntityBotCommand,MessageEntityUnknown,auth:{Authorization,SignIn,LogOut},bots:{GetAdminedBots},messages:{EditMessage}};
 exports.utils={getPeerId:entity=>'-100'+(entity.channelId||entity.id)};
 exports.Logger=class {setLevel(){};};
@@ -56,7 +56,7 @@ exports.TelegramClient=class {
     if(request instanceof EditMessage){if(exports.state.onEdit)await exports.state.onEdit(request);if(exports.state.applyEdit)exports.state.messages=exports.state.messages.map(message=>message.id===request.id?new Message({...message,message:request.message,entities:request.entities}):message);return {};}
     return {};}
   async signInWithPassword(_creds,params){exports.state.calls.push({method:'password'});await params.password();fail('password');return new User();}
-  async getMe(){exports.state.calls.push({method:'getMe'});fail('getMe');if(exports.state.onGetMe)await exports.state.onGetMe();return exports.state.me||new User();}
+  async getMe(inputPeer){exports.state.calls.push({method:'getMe'});fail('getMe');if(exports.state.onGetMe)await exports.state.onGetMe();return inputPeer ? {userId:exports.state.me?.id||'778899'} : exports.state.me||new User();}
   iterDialogs(){exports.state.calls.push({method:'dialogs'});fail('dialogs');return (async function*(){if(exports.state.onDialogs)await exports.state.onDialogs();for(const dialog of exports.state.dialogs)yield dialog;})();}
   async getEntity(peer){exports.state.calls.push({method:'entity',peer});fail('entity');if(exports.state.onEntity)await exports.state.onEntity();return typeof peer==='string'?exports.state.resolvedTarget:exports.state.dialogs.find(d=>String(d.entity.id)===peer.channelId.toString())?.entity;}
   async getMessages(peer,params){exports.state.calls.push({method:'getMessages',peer,params});fail('getMessages');if(exports.state.onGetMessages)await exports.state.onGetMessages();return exports.state.messages.filter(message=>params.ids.includes(message.id));}
@@ -93,12 +93,12 @@ function channel(id=1001,{broadcast=true,protectedChannel=false,latest=40}={}) {
   return {entity:new Api.Channel({id:String(id),accessHash:'secret-access-hash',title:'Channel '+id,username:'channel'+id,broadcast,noforwards:protectedChannel}),dialog:{topMessage:latest},message:{id:latest}};
 }
 function photo(id=41,extra={}) {
-  return new Api.Message({id,date:Math.floor(Date.now()/1000),message:'Caption https://example.test',
+  return new Api.Message({id,date:Math.floor(Date.now()/1000),post:true,message:'Caption https://example.test',
     peerId:new Api.PeerChannel({channelId:'1001'}),
     media:new Api.MessageMediaPhoto({photo:new Api.Photo({id:'media-'+id})}),...extra});
 }
 function video(id=41,{caption='Video caption https://source.example',mimeType='video/mp4',size=1024,roundMessage=false,animated=false,videoAttribute=true,...extra}={}) {
-  return new Api.Message({id,date:Math.floor(Date.now()/1000),message:caption,
+  return new Api.Message({id,date:Math.floor(Date.now()/1000),post:true,message:caption,
     peerId:new Api.PeerChannel({channelId:'1001'}),
     media:new Api.MessageMediaDocument({document:new Api.Document({id:'video-'+id,mimeType,size,
       attributes:[...(videoAttribute?[new Api.DocumentAttributeVideo({roundMessage})]:[]),...(animated?[new Api.DocumentAttributeAnimated()]:[])]})}),...extra});
@@ -141,6 +141,8 @@ async function readyDelivery(value=delivery()) {
   telegram.state.resolvedTarget=channel(9999,{broadcast:false}).entity;
   telegram.state.messages=[value.message];
   sentReference(value);
+  db().prepare(`UPDATE telegram_relay_outbox SET origin='account',account_generation=?,queued_at=?,
+    source_selected_at=(SELECT selected_at FROM telegram_personal_sources WHERE chat_id=?)`).run(stored().generation,Date.now(),source);
   return value;
 }
 async function readyAccountEdit(value=delivery()) {
@@ -367,6 +369,51 @@ test('upgrade adds manual refresh state without replacing a saved account or sou
   assert.deepEqual(account.accountStatus(),old);
   assert.equal(stored().generation,generation);
   assert.equal(stored().refresh_requested_at,0);
+});
+
+test('removing all selected sources revokes locally during an active lease, refresh and FloodWait',async()=>{
+  await login();const saved=await select();ready();
+  const message=photo();knownSourcePost(message,{status:'pending'});
+  db().prepare("UPDATE telegram_relay_outbox SET media_bytes=?").run(Buffer.from('photo'));
+  db().prepare("UPDATE telegram_personal_account SET lease_id='polling',lease_until=?,next_attempt_at=?,refresh_requested_at=?")
+    .run(Date.now()+30000,Date.now()+120000,Date.now());
+  const calls=telegram.state.calls.length;
+  const result=await account.handleAccountAction({action:'select',channelIds:[],expectedSelectionRevision:saved.selectionRevision});
+  assert.equal(telegram.state.calls.length,calls);
+  assert.ok(result.channels.every(channel=>!channel.selected));
+  assert.equal(result.selectionRevision,saved.selectionRevision+1);assert.equal(stored().lease_id,'polling');
+  const pending=db().prepare('SELECT status,media_bytes FROM telegram_relay_outbox').get();
+  assert.equal(pending.status,'cancelled');assert.equal(pending.media_bytes,null);
+  await assert.rejects(account.handleAccountAction({action:'select',channelIds:[String(source)],expectedSelectionRevision:saved.selectionRevision}),
+    error=>error.status===409&&/选择已更新/.test(error.message));
+});
+
+test('a channel save loading new peers cannot undo a later local deselection',async()=>{
+  await login();const saved=await select();
+  telegram.state.dialogs.push(channel(1003));
+  let started, finish;
+  const reading=new Promise(resolve=>{started=resolve;});
+  const approval=new Promise(resolve=>{finish=resolve;});
+  telegram.state.onDialogs=async()=>{started();await approval;};
+  const delayed=account.handleAccountAction({action:'select',channelIds:[String(source),'-1001003'],expectedSelectionRevision:saved.selectionRevision});
+  await reading;
+  try {
+    const revoked=await account.handleAccountAction({action:'select',channelIds:[],expectedSelectionRevision:saved.selectionRevision});
+    assert.ok(revoked.channels.every(channel=>!channel.selected));
+  } finally { finish(); }
+  await assert.rejects(delayed,error=>error.status===409&&/选择已更新/.test(error.message));
+  assert.ok(account.accountStatus().channels.every(channel=>!channel.selected));
+  assert.equal(stored().next_attempt_at,0);
+});
+
+test('removing a source while its photo downloads suppresses that pending enqueue',async()=>{
+  await login();await select();ready();
+  telegram.state.messages=[photo()];
+  telegram.state.onDownload=()=>select([]);
+  await account.pollTelegramAccountOnce();
+  assert.equal(telegram.state.queue.length,0);
+  assert.ok(account.accountStatus().channels.every(channel=>!channel.selected));
+  assert.equal(db().prepare('SELECT count(*) AS n FROM telegram_personal_source_posts').get().n,0);
 });
 
 test('selection seeds current top ID, preserves existing cursor and reselection timestamp increases',async()=>{
@@ -1329,6 +1376,46 @@ test('animated MP4 documents remain GIF animations instead of ordinary video',as
   assert.equal(telegram.state.queue[0].mediaKind,'animation');
 });
 
+test('only incoming broadcast posts from the saved peer reach download, observation and enqueue',async()=>{
+  await login();await select();ready();
+  const signed=userId=>new Api.PeerUser({userId});
+  telegram.state.messages=[
+    photo(41,{out:true}),video(42,{caption:'',out:true}),video(43,{animated:true,out:true}),
+    photo(44,{fromId:signed('778899')}),photo(45,{peerId:signed('555')}),
+    photo(46,{peerId:new Api.PeerChannel({channelId:'9999'})}),photo(47,{post:false}),
+    photo(48,{date:Math.floor(Date.now()/1000)+1000}),photo(49,{peerId:undefined}),
+    photo(50,{fromId:signed('123')}),photo(51),photo(98765,{peerId:new Api.PeerChannel({channelId:'9999'})}),
+  ];
+  await account.pollTelegramAccountOnce();
+  const selectedAt=db().prepare('SELECT selected_at FROM telegram_personal_sources WHERE chat_id=?').get(source).selected_at;
+  assert.equal(cursor(),51);
+  assert.deepEqual(telegram.state.queue.map(item=>[item.sourceMessageId,item.sourceSelectedAt]),[[50,selectedAt],[51,selectedAt]]);
+  assert.deepEqual(telegram.state.calls.filter(call=>call.method==='download').map(call=>call.id),[50,51]);
+  assert.deepEqual(db().prepare('SELECT source_message_id FROM telegram_personal_source_posts ORDER BY 1').all().map(row=>row.source_message_id),[50,51]);
+});
+
+test('a legacy watched outgoing photo is cancelled before its late caption can be relayed',async()=>{
+  await login();await select();ready();
+  const message=photo(41,{message:''});
+  telegram.state.messages=[message];
+  await account.pollTelegramAccountOnce();knownSourcePost(message,{status:'pending'});
+  message.out=true;message.message='My own photo';dueSourceWatch();
+  await account.pollTelegramAccountOnce();
+  assert.equal(db().prepare('SELECT status FROM telegram_relay_outbox').get().status,'cancelled');
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM telegram_personal_source_posts').get().n,0);
+  assert.equal(telegram.state.queue.length,0);assert.equal(telegram.state.observations.length,0);
+});
+
+test('old bot deliveries and unverified old account deliveries cannot edit existing destination captions',async()=>{
+  const input=await readyAccountEdit();
+  for(const [origin,epoch] of [['bot',1],['account',0],['account',1]]) {
+    db().prepare('UPDATE telegram_relay_outbox SET origin=?,source_selected_at=?').run(origin,epoch);
+    telegram.state.calls=[];
+    assert.equal((await account.editVerifiedRelayCaptionWithAccount(input)).attempted,false);
+    assert.equal(telegram.state.calls.length,0);
+  }
+});
+
 test('protected channel or message advances cursor without downloading or queuing',async()=>{
   await login();await select();ready();
   telegram.state.dialogs[0].entity.noforwards=true;
@@ -1428,9 +1515,10 @@ test('leaving a source cancels that source pending work but preserves other sour
 function dueSourceWatch() { db().prepare('UPDATE telegram_personal_source_posts SET checked_at=0').run(); }
 function knownSourcePost(message,{status='sent'}={}) {
   db().prepare(`INSERT INTO telegram_relay_outbox(source_chat_id,source_message_id,fingerprint,queued_at,revision,media_kind,
-    file_id,file_unique_id,caption,caption_entities,status,origin,account_generation,message_id,sent_at)
-    VALUES(?,?,'source-watch-'||?,?,'relay-generation','photo','f','u',?,'[]',?,'account',?,801,?)`)
-    .run(source,message.id,message.id,Date.now(),message.message,status,stored().generation,Date.now());
+    file_id,file_unique_id,caption,caption_entities,status,origin,account_generation,message_id,sent_at,source_selected_at)
+    VALUES(?,?,'source-watch-'||?,?,'relay-generation','photo','f','u',?,'[]',?,'account',?,801,?,
+      (SELECT selected_at FROM telegram_personal_sources WHERE chat_id=?))`)
+    .run(source,message.id,message.id,Date.now(),message.message,status,stored().generation,Date.now(),source);
 }
 
 test('captionless attached photos, videos and GIFs are watched and late captions forward without a new post',async()=>{
@@ -1904,6 +1992,9 @@ test('Hot history reports changed when the saved personal account no longer has 
 
 async function readyCaptionObservation({custom=true}={}) {
   const input=await readyAccountEdit(delivery(701,{custom}));
+  db().prepare(`INSERT INTO telegram_personal_source_posts(source_chat_id,source_message_id,account_generation,relay_revision,
+    selected_at,source_date,media_id_hash) SELECT source_chat_id,source_message_id,account_generation,revision,source_selected_at,0,'watch-media'
+    FROM telegram_relay_outbox WHERE message_id=?`).run(input.messageId);
   const lease='fixture-watch-lease',until=Date.now()+60000;
   db().prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='account_invalid_final',
     caption_watch_outcome='checking',caption_watch_source_version=source_version,lease_id=?,lease_until=?`).run(lease,until);
@@ -1913,8 +2004,11 @@ async function readyCaptionObservation({custom=true}={}) {
 
 function attachCaptionWindow(input, remainingMs = 1000) {
   const reference=db().prepare('SELECT id,source_version FROM telegram_relay_outbox WHERE message_id=?').get(input.messageId);
+  db().prepare(`INSERT OR IGNORE INTO telegram_personal_source_posts(source_chat_id,source_message_id,account_generation,relay_revision,
+    selected_at,source_date,media_id_hash) SELECT source_chat_id,source_message_id,account_generation,revision,source_selected_at,0,'watch-media'
+    FROM telegram_relay_outbox WHERE id=?`).run(reference.id);
   db().exec('UPDATE telegram_promotion_settings SET relay_caption_serial_enabled=1');
-  assert.equal(cycle.registerCaptionWatchWindow(db(),reference.id,Date.now()-20*60000+remainingMs),true);
+  assert.equal(cycle.registerCaptionWatchWindow(db(),reference.id,Date.now()-60*60000+remainingMs),true);
   const focus=cycle.captionWatchFocus(db(),Date.now());
   assert.equal(focus.outboxId,reference.id);
   input.window={outboxId:reference.id,sourceVersion:reference.source_version,startedAt:focus.currentStartedAt};
@@ -1987,7 +2081,7 @@ test('recurring observation refuses unsafe mutation '+reason,async()=>{
   if(reason==='version')db().prepare('UPDATE telegram_relay_outbox SET source_version=1').run();
   if(reason==='source-disabled')db().prepare('UPDATE telegram_promotion_settings SET relay_caption_watch_enabled=0').run();
   if(reason==='media-replaced')db().prepare("UPDATE telegram_relay_outbox SET caption_watch_media_id='Photo:other'").run();
-  if(reason==='missing-source')db().prepare("UPDATE telegram_relay_outbox SET origin='account',account_generation=?").run(stored().generation);
+  if(reason==='missing-source')db().prepare('DELETE FROM telegram_personal_source_posts').run();
   const result=await account.observeVerifiedRelayCaptionWithAccount(input);
   assert.equal(result.attempted,false);assert.notEqual(result.outcome,'preserved');
   assert.equal(telegram.state.calls.filter(call=>call.method==='EditMessage').length,0);
@@ -2063,7 +2157,7 @@ test('focused source refresh does not capture a snapshot after its observation e
   let at=Date.now();t.mock.method(Date,'now',()=>at);
   const {input}=await readyFocusedSourceRefresh();
   db().exec('UPDATE telegram_promotion_settings SET relay_caption_serial_enabled=1');
-  cycle.registerCaptionWatchWindow(db(),input.outboxId,at-20*60000+1000);
+  cycle.registerCaptionWatchWindow(db(),input.outboxId,at-60*60000+1000);
   const focus=cycle.captionWatchFocus(db(),at);
   input.window={outboxId:input.outboxId,sourceVersion:focus.sourceVersion,startedAt:focus.currentStartedAt};
   telegram.state.onGetMessages=()=>{at=focus.windowEndsAt;};
@@ -2088,9 +2182,13 @@ test('focused source capture returns a new version for its own window when it su
   assert.equal(cycle.captionWatchFocus(db(),Date.now()).sourceVersion,2);
 });
 
-for(const kind of ['empty','media','peer','date','selection','unknown'])test('focused source refresh waits safely for '+kind,async()=>{
+for(const kind of ['empty','media','peer','date','selection','unknown','outgoing','signed-self','not-post','previous-selection'])test('focused source refresh waits safely for '+kind,async()=>{
   const {message,input}=await readyFocusedSourceRefresh();const beforeCursor=cursor();
   if(kind==='empty')message.message=' ';
+  if(kind==='outgoing')message.out=true;
+  if(kind==='signed-self')message.fromId=new Api.PeerUser({userId:'778899'});
+  if(kind==='not-post')message.post=false;
+  if(kind==='previous-selection')db().prepare('UPDATE telegram_relay_outbox SET source_selected_at=1').run();
   if(kind==='media')message.media=new Api.MessageMediaPhoto({photo:new Api.Photo({id:'replacement'})});
   if(kind==='peer')message.peerId=new Api.PeerChannel({channelId:'9999'});
   if(kind==='date')message.date-=60;

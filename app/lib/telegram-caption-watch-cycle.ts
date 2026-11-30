@@ -66,12 +66,11 @@ function scope(db: DatabaseSync): Scope | null {
   } catch (error) { if (absentSchema(error)) return null; throw error; }
 }
 function eligible(value: Scope) { return `o.status='sent' AND o.message_id>0 AND o.revision=? AND o.source_chat_id<>?
-  AND (o.origin<>'bot' OR o.source_content_hash<>'invalid:source_inactive')
-  AND (o.origin<>'account' OR (o.account_generation=? AND ${value.accountSources ? `EXISTS(
+  AND o.origin='account' AND o.source_selected_at>0 AND o.account_generation=? AND ${value.accountSources ? `EXISTS(
     SELECT 1 FROM telegram_personal_sources s JOIN telegram_personal_source_posts w
       ON w.source_chat_id=s.chat_id AND w.selected_at=s.selected_at
-    WHERE s.chat_id=o.source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0 AND s.selected_at<=o.queued_at
-      AND w.source_message_id=o.source_message_id AND w.account_generation=o.account_generation AND w.relay_revision=o.revision)` : "0"}))`; }
+    WHERE s.chat_id=o.source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0 AND s.selected_at=o.source_selected_at
+      AND w.source_message_id=o.source_message_id AND w.account_generation=o.account_generation AND w.relay_revision=o.revision)` : "0"}`; }
 function args(value: Scope) { return [value.relay_revision, value.target_chat_id, value.account_generation] as const; }
 const windowScope = "relay_revision=? AND target_chat_id=? AND account_generation=?";
 function job(db: DatabaseSync, value: Scope, id: number) {
@@ -110,7 +109,7 @@ export function registerCaptionWatchWindow(db: DatabaseSync, outboxId: number, o
   }); } catch (error) { if (absentSchema(error)) return false; throw error; }
 }
 function discover(db: DatabaseSync, value: Scope, now: number) {
-  // Old delivered posts are historical metadata, not a new 20-minute workload after deployment.
+  // Rediscovery uses the original delivery or revision timestamp for each window.
   const outboxColumns = new Set((db.prepare("PRAGMA table_info(telegram_relay_outbox)").all() as { name: string }[]).map(row => row.name));
   const editColumns = new Set((db.prepare("PRAGMA table_info(telegram_relay_source_edits)").all() as { name: string }[]).map(row => row.name));
   const delivered = outboxColumns.has("sent_at") ? "COALESCE(NULLIF(o.sent_at,0),o.queued_at)" : "o.queued_at";
@@ -121,6 +120,11 @@ function discover(db: DatabaseSync, value: Scope, now: number) {
       WHERE w.relay_revision=? AND w.target_chat_id=? AND w.account_generation=? AND w.outbox_id=o.id AND w.source_version=o.source_version)`)
     .all(...args(value), ...args(value)) as Job[];
   for (const item of rows) insert(db, value, item, Number(item.observed_at) || 1, now);
+  // An existing sent post from the previous worker may regain source proof after its
+  // exact live refetch. Only resume the original window while its deadline is open.
+  db.prepare(`UPDATE ${WINDOWS} SET status='active' WHERE ${windowScope} AND status='inactive' AND expires_at>?
+    AND EXISTS(SELECT 1 FROM telegram_relay_outbox o WHERE ${eligible(value)} AND o.id=outbox_id AND o.source_version=${WINDOWS}.source_version)`)
+    .run(...args(value), now, ...args(value));
   db.prepare(`UPDATE ${WINDOWS} SET status='expired',attempt_started_at=0 WHERE ${windowScope} AND status='active' AND expires_at<=?`)
     .run(...args(value), now);
   db.prepare(`UPDATE ${WINDOWS} SET status='superseded',attempt_started_at=0 WHERE ${windowScope} AND status='active'
@@ -140,14 +144,14 @@ function point(db: DatabaseSync, value: Scope, row: Window | undefined, now: num
     .run(...args(value), row?.outbox_id || 0, row?.attempt_started_at || 0, row ? Math.max(row.next_check_at, row.retry_at) : 0,
       row?.last_reason || "", row?.started_at || 0, row?.expires_at || 0);
 }
-function focusValue(db: DatabaseSync, value: Scope, row: Window, item: Job): CaptionWatchFocus {
+function focusValue(db: DatabaseSync, value: Scope, row: Window): CaptionWatchFocus {
   const counts = db.prepare(`SELECT COUNT(*) AS total,SUM(status='expired') AS completed FROM ${WINDOWS} WHERE ${windowScope}`)
     .get(...args(value)) as { total: number; completed: number };
   return { outboxId: row.outbox_id, sourceVersion: row.source_version, currentStartedAt: row.attempt_started_at,
     windowStartedAt: row.started_at, windowEndsAt: row.expires_at, cycleNumber: 0,
     cycleStartedAt: row.started_at, nextCycleAt: row.expires_at, retryAt: Math.max(row.next_check_at, row.retry_at),
     position: 1, total: counts.total, completed: counts.completed || 0,
-    sourceEvidence: item.origin === "account" ? "source_read" : "bot_updates" };
+    sourceEvidence: "source_read" };
 }
 
 /** Select due work fairly. Deferring A leaves B runnable; each caption retains its own fixed lifetime. */
@@ -180,7 +184,7 @@ export function captionWatchFocus(db: DatabaseSync, now = Date.now()): CaptionWa
       row = window(db, active, row.outbox_id, row.source_version)!;
     }
     point(db, active, row, now);
-    return focusValue(db, active, row, item);
+    return focusValue(db, active, row);
   }); } catch (error) { if (absentSchema(error)) return null; throw error; }
 }
 
@@ -274,7 +278,7 @@ export function captionWatchCycleStatus(db: DatabaseSync, now = Date.now()) {
       nextExpiryAt: counts.next_expiry, intervalMinutes: 1, cycleNumber: 0,
       cycleStartedAt: row?.started_at || null, currentStartedAt: row?.attempt_started_at || null,
       nextCycleAt: counts.next_expiry, nextAttemptAt: value.active && counts.next_attempt !== null ? Math.max(now, counts.next_attempt) : null,
-      position: row ? 1 : 0, total: counts.total, sourceEvidence: item ? item.origin === "account" ? "source_read" : "bot_updates" : null,
+      position: row ? 1 : 0, total: counts.total, sourceEvidence: item ? "source_read" : null,
       retryAt: row && row.retry_at > 0 ? row.retry_at : null, lastReason,
       currentState: !value.active ? "paused" : row ? item?.caption_watch_outcome === "checking" ? "checking"
         : Math.max(row.next_check_at, row.retry_at) > now ? "scheduled" : "waiting" : "idle", reason: lastReason };

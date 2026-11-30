@@ -1,3 +1,5 @@
+.cms-shell .cms-relay-sources { margin-top: 24px; }
+.cms-shell .cms-relay-hint a { color: var(--cms-green); text-decoration: underline; text-underline-offset: 3px; }
 .cms-shell .cms-settings-panel.cms-relay-panel {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

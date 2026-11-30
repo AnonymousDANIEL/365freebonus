@@ -35,15 +35,15 @@ function database(filename = ':memory:') {
       account_generation TEXT,relay_revision TEXT,selected_at INTEGER);
     CREATE TABLE telegram_relay_source_edits(outbox_id INTEGER,source_version INTEGER,status TEXT,created_at INTEGER DEFAULT 0);
     CREATE TABLE telegram_relay_outbox(id INTEGER PRIMARY KEY,revision TEXT,status TEXT,message_id INTEGER,
-      origin TEXT,account_generation TEXT,source_chat_id INTEGER,source_message_id INTEGER,queued_at INTEGER,sent_at INTEGER,
+      origin TEXT,account_generation TEXT,source_selected_at INTEGER NOT NULL DEFAULT 0,source_chat_id INTEGER,source_message_id INTEGER,queued_at INTEGER,sent_at INTEGER,
       source_version INTEGER DEFAULT 0,source_content_hash TEXT DEFAULT '',caption TEXT DEFAULT 'PRIVATE_CAPTION',
       caption_watch_outcome TEXT DEFAULT '',caption_watch_source_version INTEGER DEFAULT -1,
       caption_watch_checked_at INTEGER DEFAULT 0);`);
   schema(db); return db;
 }
 function add(db, id, { state = 'sent', invalid = false, source = -1001, at = now } = {}) {
-  db.prepare(`INSERT INTO telegram_relay_outbox(id,revision,status,message_id,origin,account_generation,
-    source_chat_id,source_message_id,queued_at,sent_at,source_content_hash) VALUES(?,'current',?,?,'account','account-private',?,?,?,?,?)`)
+  db.prepare(`INSERT INTO telegram_relay_outbox(id,revision,status,message_id,origin,account_generation,source_selected_at,
+    source_chat_id,source_message_id,queued_at,sent_at,source_content_hash) VALUES(?,'current',?,?,'account','account-private',1,?,?,?,?,?)`)
     .run(id, state, id + 100, source, id, at - 1000, at, invalid ? 'invalid:caption' : 'hash');
   db.prepare('INSERT INTO telegram_personal_source_posts VALUES(?,?,?, ?,1)').run(source, id, 'account-private', 'current');
 }
@@ -221,15 +221,58 @@ test('missing legacy schema is inert and all writes compose within an existing t
   } finally { db.close(); }
 });
 
-for (const missing of ['row', 'tables']) test('Bot windows do not require personal account ' + missing, () => {
+test('only personally observed posts from the current saved selection can open a watch window', () => {
+  const db = database(); try {
+    for (let id = 1; id <= 4; id++) add(db, id);
+    db.exec(`UPDATE telegram_relay_outbox SET origin='bot' WHERE id=1;
+      UPDATE telegram_relay_outbox SET source_selected_at=0 WHERE id=2;
+      UPDATE telegram_relay_outbox SET source_selected_at=2 WHERE id=3;`);
+    assert.equal(focus(db, now).outboxId, 4);
+    assert.deepEqual(windows(db).map(row => row.outbox_id), [4]);
+    assert.equal(status(db, now).sourceEvidence, 'source_read');
+    assert.equal(register(db, 1, now), false);
+    db.exec('UPDATE telegram_personal_sources SET selected_at=2');
+    assert.equal(focus(db, now + minute), null);
+    assert.equal(windows(db)[0].status, 'inactive');
+  } finally { db.close(); }
+});
+
+test('a freshly reverified legacy post resumes the same minute schedule before its original expiry only', () => {
+  const db = database(); try {
+    add(db, 1);
+    focus(db, now);
+    mark(db, 1, now + 100);
+    assert.equal(complete(db, 1, 0, now + 100), true);
+    const original = windows(db)[0];
+    db.exec('UPDATE telegram_relay_outbox SET source_selected_at=0');
+    assert.equal(focus(db, now + 1000), null);
+    assert.equal(windows(db)[0].status, 'inactive');
+
+    db.exec('UPDATE telegram_relay_outbox SET source_selected_at=1');
+    const restored = focus(db, now + 2000);
+    assert.equal(restored.outboxId, 1);
+    assert.deepEqual([restored.windowStartedAt, restored.windowEndsAt, restored.retryAt],
+      [original.started_at, original.expires_at, original.next_check_at]);
+    assert.equal(windows(db)[0].verified_count, 1);
+
+    db.exec('UPDATE telegram_relay_outbox SET source_selected_at=0');
+    assert.equal(focus(db, now + minute), null);
+    db.exec('UPDATE telegram_relay_outbox SET source_selected_at=1');
+    assert.equal(focus(db, original.expires_at), null);
+    assert.equal(windows(db).length, 1);
+    assert.equal(windows(db)[0].expires_at, original.expires_at);
+  } finally { db.close(); }
+});
+
+for (const missing of ['row', 'tables']) test('missing personal account ' + missing + ' leaves all relay sources inactive', () => {
   const db = database(); try {
     add(db, 1); add(db, 2); db.exec("UPDATE telegram_relay_outbox SET origin='bot' WHERE id=1");
     if (missing === 'row') db.exec('DELETE FROM telegram_personal_account');
     else db.exec('DROP TABLE telegram_personal_account; DROP TABLE telegram_personal_sources; DROP TABLE telegram_personal_source_posts');
-    const current = focus(db, now); assert.equal(current.outboxId, 1); assert.equal(current.sourceEvidence, 'bot_updates');
-    defer(db, 1, now + minute, 'bot_updates_gap', 0); assert.equal(status(db, now).lastReason, 'bot_updates_gap');
-    assert.equal(status(db, now).sourceEvidence, 'bot_updates'); assert.equal(status(db, now).active, 1);
-    assert.equal(isCurrent(db, 1, 0, current.currentStartedAt, now + 1), false);
+    assert.equal(focus(db, now), null);
+    assert.equal(register(db, 1, now), false);
+    assert.equal(register(db, 2, now), false);
+    assert.deepEqual(windows(db), []);
   } finally { db.close(); }
 });
 

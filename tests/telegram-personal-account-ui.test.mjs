@@ -11,7 +11,7 @@ const code = ts.transpileModule(source, {
 const channel = (id, title, username, selected = false) => ({ id, title, username, selected, joined: true });
 const initial = {
   connected: true, stage: 'connected', hasApiCredentials: true, lastError: '',
-  lastPolledAt: null, syncedAt: 1000, refreshPending: false,
+  lastPolledAt: null, syncedAt: 1000, refreshPending: false, selectionRevision: 1,
   channels: [
     channel('1', 'Saved Wallet', 'savedwallet', true),
     channel('2', 'Ｓｕｐｅｒ Wallet', 'SuperWallet319'),
@@ -46,6 +46,11 @@ function harness() {
   const request = async (path, method = 'GET', body) => {
     calls.push({ path, method, body });
     if (method === 'GET') return saved;
+    if (body.action === 'select') {
+      if (body.expectedSelectionRevision !== saved.selectionRevision) throw Object.assign(new Error('stale selection'), { status: 409 });
+      saved = { ...saved, selectionRevision: saved.selectionRevision + 1, channels: saved.channels.map(c => ({ ...c, selected: body.channelIds.includes(c.id) })) };
+      return saved;
+    }
     assert.equal(body.action, 'refresh');
     return refreshResponse;
   };
@@ -57,7 +62,7 @@ function harness() {
       if (name.endsWith('.css')) return {};
       throw Error(`Unexpected import ${name}`);
     },
-    document: {
+    Error, document: {
       visibilityState: 'visible',
       addEventListener(name, listener) { listeners.set(name, listener); },
       removeEventListener(name) { listeners.delete(name); },
@@ -72,7 +77,7 @@ function harness() {
     for (const effect of effects.splice(0)) effect();
   }
   async function flush() {
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
     render();
   }
   function nodes(node) {
@@ -150,7 +155,7 @@ test('a queued refresh preserves in-progress selections and search until a real 
     h.render();
     assert.equal(h.lookup('telegram-source-2').props.checked, true);
     assert.equal(h.button('保存来源频道').props.disabled, true);
-    assert.match(h.text(), /列表同步后可保存/);
+    assert.match(h.text(), /等待 Telegram 后可保存新增来源/);
     await h.poll({ ...initial, refreshPending: false, syncedAt: 2000,
       channels: [...initial.channels, channel('4', 'New Wallet', 'new_wallet')] });
     assert.equal(h.search().props.value, 'wallet');
@@ -175,5 +180,45 @@ test('a refresh failure retains searchable results and does not announce an upda
     assert.deepEqual(h.results(), ['telegram-source-2']);
     assert.match(h.text(), /同步频道失败/);
     assert.doesNotMatch(h.text(), /频道列表已更新/);
+  } finally { h.close(); }
+});
+
+test('source removals can be saved during a pending refresh and Telegram cooldown, additions still wait', async () => {
+  const h = harness();
+  try {
+    await h.flush();
+    h.acceptRefresh({ ...initial, refreshPending: true, retryAt: Date.now() + 60000 });
+    h.button('刷新频道列表').props.onClick();
+    await h.flush();
+    h.lookup('telegram-source-1').props.onChange({ target: { checked: false } }); h.render();
+    assert.equal(h.button('保存来源频道').props.disabled, false);
+    h.lookup('telegram-source-2').props.onChange({ target: { checked: true } }); h.render();
+    assert.equal(h.button('保存来源频道').props.disabled, true);
+    h.lookup('telegram-source-2').props.onChange({ target: { checked: false } }); h.render();
+    h.button('保存来源频道').props.onClick();
+    await h.flush();
+    assert.equal(h.calls.at(-1).body.action, 'select');
+    assert.equal(h.calls.at(-1).body.channelIds.length, 0);
+    assert.equal(h.lookup('telegram-source-1').props.checked, false);
+    assert.equal(h.button('保存来源频道').props.disabled, true);
+  } finally { h.close(); }
+});
+
+test('a background poll cannot advance the revision of a dirty source draft over another administrator’s removal', async () => {
+  const h = harness();
+  try {
+    await h.flush();
+    h.acceptRefresh({ ...initial, refreshPending: true });
+    h.button('刷新频道列表').props.onClick();
+    await h.flush();
+    h.lookup('telegram-source-2').props.onChange({ target: { checked: true } }); h.render();
+    await h.poll({ ...initial, selectionRevision: 2, channels: initial.channels.map(c => ({ ...c, selected: false })) });
+    h.button('保存来源频道').props.onClick();
+    await h.flush();
+    assert.equal(h.calls.find(c => c.body?.action === 'select').body.expectedSelectionRevision, 1);
+    assert.equal(h.lookup('telegram-source-1').props.checked, false);
+    assert.equal(h.lookup('telegram-source-2').props.checked, false);
+    assert.match(h.text(), /已载入最新选择，请重新勾选并保存/);
+    assert.equal(h.button('保存来源频道').props.disabled, true);
   } finally { h.close(); }
 });

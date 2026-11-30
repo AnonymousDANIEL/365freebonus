@@ -12,7 +12,7 @@ export function getDataDirectory(): string {
 function migrate(db: DatabaseSync) {
   if (migrated.has(db)) return;
   const readVersion = () => (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-  if (readVersion() < 39) {
+  if (readVersion() < 40) {
     db.exec("BEGIN IMMEDIATE");
     try {
       // Read again inside the write lock, so concurrent process starts cannot
@@ -706,6 +706,21 @@ function migrate(db: DatabaseSync) {
         WHERE status='active' AND expires_at-started_at=1200000;
         PRAGMA user_version=39;
       `);
+      if (version < 40) {
+        // Imported/restored databases may already contain the additive column.
+        const columns = db.prepare("PRAGMA table_info(telegram_relay_outbox)").all() as { name: string }[];
+        if (!columns.some(column => column.name === "source_selected_at")) {
+          db.exec("ALTER TABLE telegram_relay_outbox ADD COLUMN source_selected_at INTEGER NOT NULL DEFAULT 0");
+        }
+        db.exec(`
+          UPDATE telegram_relay_outbox SET status='cancelled',lease_id='',lease_until=0,media_bytes=NULL
+          WHERE status='pending' AND (origin<>'account' OR source_selected_at=0);
+          UPDATE telegram_relay_source_edits SET status='superseded',outcome='source_inactive'
+          WHERE status='pending' AND outbox_id IN (SELECT id FROM telegram_relay_outbox
+            WHERE origin<>'account' OR (status='cancelled' AND source_selected_at=0));
+          PRAGMA user_version=40;
+        `);
+      }
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }

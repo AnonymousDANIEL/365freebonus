@@ -6,7 +6,7 @@
 .cms-shell .cms-telegram-channel-list { display: grid; max-height: 340px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--cms-line); border-radius: 8px; background: var(--cms-input); }
 .cms-shell label.cms-telegram-channel { display: flex; align-items: flex-start; gap: 11px; padding: 13px 14px; cursor: pointer; margin: 0; }
 .cms-shell label.cms-telegram-channel + label.cms-telegram-channel { border-top: 1px solid var(--cms-line); }
-.cms-shell label.cms-telegram-channel input { width: 17px; height: 17px; min-width: 17px; margin: 2px 0 0; accent-color: var(--cms-green); }
+.cms-shell label.cms-telegram-channel input { width: 17px; height: 17px; min-height: 17px; min-width: 17px; padding: 0; margin: 2px 0 0; accent-color: var(--cms-green); }
 .cms-shell .cms-telegram-channel > span { display: grid; gap: 3px; min-width: 0; }
 .cms-shell .cms-telegram-channel strong { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; font-weight: 600; }
 .cms-shell .cms-telegram-channel small { font-size: 10px; color: var(--cms-muted); overflow-wrap: anywhere; }

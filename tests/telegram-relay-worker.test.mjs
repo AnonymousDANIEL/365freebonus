@@ -109,7 +109,6 @@ const previousDataDir = process.env.DATA_DIR;
 const now = 1_800_000_000_000;
 const source = -1001230001;
 const target = -1001239999;
-const botId = 12345678;
 const token = '12345678:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const ciphertext = 'fixture-promotion-ciphertext';
 const ok = result => ({ok:true,result});
@@ -131,6 +130,7 @@ function closeDatabase() {
 }
 test.beforeEach(t => {
   recurringWatchTest=false;
+  t.mock.method(Date,'now',()=>telegram.now);
   process.env.DATA_DIR = mkdtempSync(path.join(fixture, 'case-'));
   media.files.clear(); media.onDownload=null; media.onIdentity=null;
   personalEdit.calls.length=0;personalEdit.results.length=0;personalEdit.recheckCalls.length=0;personalEdit.recheckResults.length=0;personalEdit.blockedCalls=0;personalEdit.blockedResults.length=0;personalEdit.auditOrder.length=0;
@@ -152,6 +152,11 @@ function configure({enabled=true,startedAt=now-10_000,revision='relay-revision',
     (id,enabled,chat_id,token_ciphertext,chat_bot_token_ciphertext,relay_enabled,relay_chat_id,relay_started_at,relay_revision,relay_caption_serial_enabled)
     VALUES ('primary',?,'-1009990000',?,'fixture-chatbot-ciphertext',?,'@join365freebonusgroup',?,?,0)`)
     .run(Number(channelEnabled),ciphertext,Number(enabled),startedAt,revision);
+  getSqlite().exec(`CREATE TABLE telegram_personal_account(id TEXT PRIMARY KEY,generation TEXT,stage TEXT, session_ciphertext TEXT,
+    lease_until INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE telegram_personal_sources(chat_id INTEGER PRIMARY KEY,selected INTEGER,joined INTEGER,selected_at INTEGER,blocked INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO telegram_personal_account(id,generation,stage,session_ciphertext) VALUES('primary','account-generation','connected','fixture-session');`);
+  accountSource();
 }
 function photo(id=1,extra={}) {
   return {update_id:id,message:{
@@ -171,9 +176,24 @@ function jobs(){return getSqlite().prepare('SELECT * FROM telegram_relay_outbox 
 function sends(){return telegram.calls.filter(call=>call.method==='sendPhoto'||call.method==='sendAnimation'||call.method==='sendVideo'||call.method==='sendDocument');}
 function edits(){return telegram.calls.filter(call=>call.method==='editMessageCaption');}
 function decrypt(value){assert.equal(value,ciphertext,'relay must decrypt the promotion bot, never ChatBot');return token;}
-async function poll(at=now,updates=[]) {
-  telegram.now=at; telegram.updates.push(Array.isArray(updates)?ok(updates):updates);
+// The transport fixtures use familiar Telegram media fields. Adapt only the payload here.
+// Source authorization, deduplication, queueing, delivery, and caption edits run in production code.
+async function poll(at=now,messages=[]) {
+  telegram.now=at;
   await relay.pollTelegramRelayOnce(decrypt,()=>at);
+  const revision=getSqlite().prepare("SELECT relay_revision FROM telegram_promotion_settings WHERE id='primary'").get().relay_revision;
+  for(const update of messages) {
+    const message=update.message ?? update.channel_post ?? update.edited_channel_post;
+    const kind=message?.photo?'photo':message?.animation?'animation':message?.video?'video':null;
+    if(!kind)continue;
+    const file=kind==='photo'?message.photo.at(-1):message[kind];
+    const selection=getSqlite().prepare('SELECT selected_at FROM telegram_personal_sources WHERE chat_id=?').get(message.chat.id);
+    const input=accountPhoto({sourceChatId:message.chat.id,sourceSelectedAt:selection?.selected_at ?? 0,
+      sourceMessageId:message.message_id,sourceDate:message.date,mediaGroupId:message.media_group_id ?? '',
+      caption:message.caption ?? '',captionEntities:message.caption_entities ?? [],mediaKind:kind,
+      sourceMediaId:file.file_unique_id,bytes:media.files.get(file.file_id) ?? Buffer.from(file.file_id),relayRevision:revision});
+    await relay.enqueuePersonalRelayMedia(input);
+  }
 }
 let recurringWatchTest=false;
 async function deliver(at=now) {
@@ -193,7 +213,7 @@ test('photo relay verifies its target and uses the promotion bot independently o
   assert.equal(sends().length,1);
   const call=sends()[0];
   assert.equal(call.parameters.chat_id,target);
-  assert.equal(call.parameters.photo,'photo-1');
+  assert.equal(Buffer.from(call.upload.bytes).toString(),'photo-1');
   assert.equal(call.parameters.caption,'Offer 1\nhttps://365freebonus.com/');
   assert.deepEqual(call.parameters.reply_markup,{inline_keyboard:relayKeyboard()});
   assert.deepEqual(call.parameters.caption_entities,[{type:'url',offset:'Offer 1\n'.length,length:'https://365freebonus.com/'.length}]);
@@ -204,31 +224,20 @@ test('photo relay verifies its target and uses the promotion bot independently o
   assert.equal(getSqlite().prepare("SELECT enabled FROM telegram_promotion_settings WHERE id='primary'").get().enabled,0);
 });
 
-test('only captioned attached media enter the queue, including received third-party bot posts',async()=>{
+test('Bot API updates from a selected or unselected chat never enter the account relay',async()=>{
   configure();
-  const inputs=[
-    photo(1,{photo:undefined,text:'Text alone',caption:undefined}),
-    photo(2,{caption:'   '}),
-    photo(3,{chat:{id:123,type:'private'}}),
-    photo(4,{chat:{id:source,type:'channel'},has_protected_content:true}),
-    photo(5,{has_protected_content:true}),
-    photo(6,{chat:{id:target,type:'supergroup'}}),
-    photo(7,{from:{id:botId,is_bot:true}}),
-    photo(8,{caption:undefined,photo:undefined,video:{file_id:'video',file_unique_id:'video-unique'}}),
-    photo(9,{photo:undefined,animation:{file_id:'gif-9',file_unique_id:'gif-unique-9'},from:{id:77,is_bot:true}}),
-    photo(10,{reply_markup:{inline_keyboard:relayKeyboard()}}),
-  ];
-  await poll(now,inputs);
-  assert.equal(jobs().length,1);
-  assert.equal(jobs()[0].media_kind,'animation');
-  assert.equal(jobs()[0].source_message_id,1009);
-  assert.ok(relay.relayStatus(getSqlite()).counts.skipped>=9);
+  telegram.updates.push(ok([
+    photo(),photo(2,{chat:{id:source-1,type:'supergroup'}}),photo(3,{chat:{id:321,type:'private'}}),
+    {update_id:4,channel_post:photo(4).message},{update_id:5,edited_channel_post:photo(5).message}
+  ]));
+  await relay.pollTelegramRelayOnce(decrypt,()=>now);
   await deliver();
-  assert.equal(sends()[0].method,'sendAnimation');
-  assert.equal(sends()[0].parameters.animation,'gif-9');
+  assert.equal(telegram.polls.length,0);
+  assert.equal(jobs().length,0);
+  assert.equal(sends().length,0);
 });
 
-test('generated Game Tips never enter the bot or personal-account relay queue', async t => {
+test('generated Game Tips never enter the selected source relay queue', async t => {
   await configureAccount(t);
   const caption = gameTipsCaption('MEGA888', 'bonus-roundup');
   await poll(now + 5_000, [photo(1, { caption, reply_markup: undefined }), photo(2, { caption: 'Ordinary Game Tips from our own group' })]);
@@ -257,7 +266,7 @@ test('previously queued branded copies are cancelled before send, while ordinary
   assert.equal(cancelled.media_bytes, null);
   assert.equal(delivered.id, ordinary.id);
   assert.equal(delivered.status, 'sent');
-  assert.deepEqual(sends().map(call => call.parameters.photo), ['photo-1','photo-3']);
+  assert.deepEqual(sends().map(call => Buffer.from(call.upload.bytes).toString()), ['photo-1','photo-3']);
 });
 
 test('updates older than activation are ignored and no prior private or group history is imported',async()=>{
@@ -265,19 +274,19 @@ test('updates older than activation are ignored and no prior private or group hi
   await poll(now,[photo(1,{date:now/1000-1}),photo(2)]);
   assert.equal(jobs().length,1);
   assert.equal(jobs()[0].source_message_id,1002);
-  assert.equal(state().next_offset,3);
+  assert.equal(state().next_offset,0);
 });
 
-test('the persisted cursor and per-message key prevent redelivery across polls and SQLite reopening',async()=>{
-  configure();const input=photo();await poll(now,[input]);await deliver();
-  const offset=state().next_offset;assert.equal(offset,2);
+test('the per-message key prevents re-delivery across account scans and database reopening',async()=>{
+  configure();
+  const input=photo();
+  await poll(now,[input]);await deliver();
   closeDatabase();await poll(now+4000,[input]);await deliver(now+4000);
-  assert.equal(telegram.polls.at(-1).offset,offset);
-  assert.equal(jobs().length,1);assert.equal(sends().length,1);
+  assert.equal(jobs().length,1);assert.equal(sends().length,1);assert.equal(telegram.polls.length,0);
 });
 
 test('different captioned photos in one album both send while the same photo echoed in another group is skipped',async()=>{
-  configure();const first=photo(1,{media_group_id:'album-1'});
+  configure();accountSource(source-1);const first=photo(1,{media_group_id:'album-1'});
   const albumOther=photo(2,{media_group_id:'album-1',caption:first.message.caption});
   const echo=photo(3,{chat:{id:source-1,type:'supergroup'},caption:'Offer 1\nhttps://another.example/signup',photo:first.message.photo});
   await poll(now,[first,albumOther,echo]);
@@ -286,7 +295,7 @@ test('different captioned photos in one album both send while the same photo ech
   assert.equal(sends()[0].parameters.caption,sends()[1].parameters.caption);
 });
 
-for(const kind of ['photo','video','animation'])test(`the same caption on two different Bot ${kind} attachments does not suppress either media`,async()=>{
+for(const kind of ['photo','video','animation'])test(`the same caption on two different selected ${kind} attachments does not suppress either media`,async()=>{
   configure();const caption='Same offer https://source.example/offer';
   const input=id=>kind==='video'?video(id,{caption}):kind==='animation'
     ?photo(id,{photo:undefined,caption,animation:{file_id:`gif-${id}`,file_unique_id:`gif-unique-${id}`}}):photo(id,{caption});
@@ -310,13 +319,12 @@ test('global group pacing retains queued notices and sends no faster than every 
   assert.equal(jobs().filter(job=>job.status==='sent').length,2);
 });
 
-test('outgoing Webhooks and inaccessible target groups prevent polling without removing integrations',async()=>{
+test('the configured target can publish account media without touching the bot webhook',async()=>{
   configure();telegram.webhook='https://webhook.example/receiver';
-  await poll(now,[photo()]);
-  assert.equal(telegram.polls.length,0);assert.equal(jobs().length,0);
-  assert.equal(relay.relayStatus(getSqlite()).ready,false);
-  assert.match(relay.relayStatus(getSqlite()).lastError,/Webhook/i);
-  assert.equal(telegram.calls.some(call=>call.method==='deleteWebhook'),false);
+  await poll(now,[photo()]);await deliver();
+  assert.equal(telegram.polls.length,0);assert.equal(sends().length,1);
+  assert.equal(relay.relayStatus(getSqlite()).ready,true);
+  assert.equal(telegram.calls.some(call=>['getWebhookInfo','deleteWebhook'].includes(call.method)),false);
 });
 
 test('missing destination membership keeps the relay paused until access can be verified',async()=>{
@@ -340,21 +348,18 @@ test('photo permission is sufficient when the target disallows animations and ot
   assert.equal(sends().length,1);assert.equal(sends()[0].method,'sendPhoto');assert.equal(jobs()[0].status,'sent');
 });
 
-test('removal from one source cancels only that source queue while other groups remain eligible',async()=>{
-  configure();const otherSource=source-1,remainingSource=source-2;
-  await poll(now,[photo(1),photo(2,{chat:{id:otherSource,type:'supergroup'}}),photo(3,{chat:{id:remainingSource,type:'supergroup'}})]);
+test('deselected and departed channels lose queued jobs while another selected source still publishes',async()=>{
+  configure();
+  const otherSource=source-1,remainingSource=source-2;
+  accountSource(otherSource);accountSource(remainingSource);
+  await poll(now,[photo(1),photo(2,{chat:{id:otherSource}}),photo(3,{chat:{id:remainingSource}})]);
   assert.equal(jobs().length,3);
-  const membership=(id,chatId,status,userId=botId)=>({update_id:id,my_chat_member:{
-    chat:{id:chatId,type:'supergroup'},date:(now+1000)/1000,from:{id:42,is_bot:false},
-    old_chat_member:{status:'member',user:{id:userId,is_bot:true}},
-    new_chat_member:{status,user:{id:userId,is_bot:true}},
-  }});
-  await poll(now+1000,[membership(4,source,'left'),membership(5,otherSource,'kicked'),membership(6,remainingSource,'kicked',99999)]);
-  assert.deepEqual(jobs().map(job=>({source:job.source_chat_id,status:job.status})),[
-    {source,status:'cancelled'},{source:otherSource,status:'cancelled'},{source:remainingSource,status:'pending'},
-  ]);
+  accountSource(source,{selected:0});accountSource(otherSource,{joined:0});
   await deliver(now+1000);
-  assert.equal(sends().length,1);assert.equal(sends()[0].parameters.photo,'photo-3');
+  assert.deepEqual(jobs().map(job=>[job.source_chat_id,job.status]),[
+    [source,'cancelled'],[otherSource,'cancelled'],[remainingSource,'sent'],
+  ]);
+  assert.equal(sends().length,1);assert.equal(Buffer.from(sends()[0].upload.bytes).toString(),'photo-3');
 });
 
 test('a different bot identity cannot consume source updates',async()=>{
@@ -405,11 +410,10 @@ test('an interrupted sending lease becomes unknown rather than being automatical
   await deliver();assert.equal(jobs()[0].status,'unknown');assert.equal(sends().length,0);
 });
 
-test('poll conflicts are reported without acknowledging or deleting pending source updates',async()=>{
-  configure();await poll(now,{ok:false,code:409,retryAfter:0});
-  assert.equal(state().next_offset,0);assert.equal(jobs().length,0);
-  assert.match(relay.relayStatus(getSqlite()).lastError,/轮询|Webhook|其他/);
-  assert.equal(telegram.calls.some(call=>call.method==='deleteWebhook'),false);
+test('another application polling the bot does not interfere with personal-source delivery',async()=>{
+  configure();telegram.onPoll=()=>({ok:false,code:409,retryAfter:0});
+  await poll(now,[photo()]);await deliver();
+  assert.equal(telegram.polls.length,0);assert.equal(sends().length,1);assert.equal(state().last_error,'');
 });
 
 test('same-bot credential rotation keeps cursor and queued work while using only the new credential',async()=>{
@@ -441,14 +445,14 @@ test('a configured username cannot silently redirect the pinned destination, inc
   assert.equal(state().target_chat_id,target,'the original canonical group ID must remain pinned');
   assert.equal(relay.relayStatus(getSqlite()).ready,false);
   assert.ok(relay.relayStatus(getSqlite()).lastError);
-  assert.equal(telegram.polls.length,1,'source messages must not be consumed for an unapproved replacement target');
+  assert.equal(telegram.polls.length,0,'source messages must not be consumed for an unapproved replacement target');
   await deliver(now+60_000);assert.equal(sends().length,0);
 
   closeDatabase();
   await relay.pollTelegramRelayOnce(decrypt,()=>now+120_000);
   assert.equal(state().target_chat_id,target,'the pin must survive a process/database reconnect');
   assert.equal(relay.relayStatus(getSqlite()).ready,false);
-  assert.equal(jobs().length,1);assert.equal(telegram.polls.length,1);
+  assert.equal(jobs().length,1);assert.equal(telegram.polls.length,0);
   await deliver(now+120_000);assert.equal(sends().length,0);
 
   // An authenticated owner choosing a new destination creates a new settings
@@ -464,13 +468,12 @@ test('a configured username cannot silently redirect the pinned destination, inc
   assert.equal(jobs()[0].status,'cancelled','the old destination job must not be silently retargeted');
 });
 
-test('a disabled setting during an in-flight poll cannot consume or persist source content',async()=>{
-  configure();telegram.onPoll=async()=>{
-    getSqlite().prepare("UPDATE telegram_promotion_settings SET relay_enabled=0 WHERE id='primary'").run();
-    return ok([photo()]);
+test('disabling the relay during target verification prevents subsequent account ingestion',async()=>{
+  configure();telegram.onRequest=method=>{
+    if(method==='getChatMember')getSqlite().exec('UPDATE telegram_promotion_settings SET relay_enabled=0');
   };
-  await poll(now);
-  assert.equal(jobs().length,0);assert.equal(state().next_offset,0);assert.equal(sends().length,0);
+  await poll(now,[photo()]);await deliver();
+  assert.equal(jobs().length,0);assert.equal(telegram.polls.length,0);assert.equal(sends().length,0);
 });
 
 test('explicit repeated rate-limit rejections stop after five attempts',async()=>{
@@ -567,7 +570,7 @@ test('v17 migration preserves notes, credentials and existing queues while activ
     ALTER TABLE telegram_promotion_settings DROP COLUMN relay_revision;
     PRAGMA user_version=17;`);
   closeDatabase();const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   const current=migrated.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get();
   assert.equal(current.relay_enabled,1);assert.equal(current.relay_started_at,now);assert.ok(current.relay_revision);
   assert.equal(current.relay_chat_id,'@join365freebonusgroup');
@@ -581,24 +584,56 @@ test('v17 migration preserves notes, credentials and existing queues while activ
   assert.equal(migrated.prepare('SELECT COUNT(*) AS count FROM telegram_relay_outbox').get().count,0);
 });
 
+test('v39 upgrade requires new source proof, retires unsent media and keeps submitted work and history intact', () => {
+  configure();
+  const db = getSqlite();
+  db.exec('ALTER TABLE telegram_relay_outbox DROP COLUMN source_selected_at');
+  const insert = db.prepare(`INSERT INTO telegram_relay_outbox
+    (source_chat_id,source_message_id,fingerprint,queued_at,revision,media_kind,file_id,file_unique_id,caption,
+     origin,account_generation,status,message_id,lease_id,lease_until,media_bytes)
+    VALUES(?,?,?,?,'relay-revision','photo','old-file','old-id','old caption',?,'account-generation',?,?,?, ?,?)`);
+  const expected = [['bot','pending'], ['account','pending'], ['bot','sent'], ['account','sent'],
+    ['account','sending'], ['bot','unknown']];
+  for (const [index, [origin, status]] of expected.entries()) {
+    const messageId = index + 1;
+    insert.run(source, messageId, 'old-' + messageId, now, origin, status, status === 'sent' ? 500 + index : null,
+      status === 'sending' ? 'in-flight' : '', status === 'sending' ? now + 1000 : 0,
+      ['pending','sending'].includes(status) ? Buffer.from('old-media') : null);
+  }
+  db.exec(`INSERT INTO telegram_relay_source_edits(outbox_id,source_version,caption,caption_entities,baseline_caption,baseline_entities,created_at)
+    SELECT id,1,'new','[]',caption,'[]',1 FROM telegram_relay_outbox;
+    INSERT INTO telegram_relay_media_keys(day_key,media_key,outbox_id) VALUES('2026-11-30','known-delivery',3);
+    PRAGMA user_version=39;`);
+  closeDatabase();
+  const migrated = getSqlite();
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 40);
+  const rows = jobs();
+  assert.ok(rows.every(job => job.source_selected_at === 0));
+  assert.deepEqual(rows.map(job => job.status), ['cancelled','cancelled','sent','sent','sending','unknown']);
+  assert.ok(rows.slice(0,2).every(job => job.media_bytes === null && job.lease_id === '' && job.lease_until === 0));
+  assert.deepEqual(rows.slice(2,4).map(job => job.message_id), [502,503]);
+  assert.equal(rows[4].lease_id, 'in-flight');
+  assert.equal(Buffer.from(rows[4].media_bytes).toString(), 'old-media');
+  const edits = migrated.prepare('SELECT status,outcome FROM telegram_relay_source_edits ORDER BY outbox_id').all();
+  assert.deepEqual(edits.map(row => row.status), ['superseded','superseded','superseded','pending','pending','superseded']);
+  assert.ok(edits.filter(row => row.status === 'superseded').every(row => row.outcome === 'source_inactive'));
+  assert.equal(migrated.prepare("SELECT outbox_id FROM telegram_relay_media_keys WHERE media_key='known-delivery'").get().outbox_id, 3);
+  assert.equal(telegram.calls.length, 0);
+});
+
 function accountSource(chatId=source,{selected=1,joined=1,selectedAt=now-5000}={}) {
   getSqlite().prepare(`INSERT OR REPLACE INTO telegram_personal_sources(chat_id,selected,joined,selected_at)
     VALUES(?,?,?,?)`).run(chatId,selected,joined,selectedAt);
 }
 async function configureAccount(t) {
-  t.mock.method(Date,'now',()=>now);
   configure();
-  getSqlite().exec(`CREATE TABLE telegram_personal_account(id TEXT PRIMARY KEY,generation TEXT,stage TEXT);
-    CREATE TABLE telegram_personal_sources(chat_id INTEGER PRIMARY KEY,selected INTEGER,joined INTEGER,selected_at INTEGER,blocked INTEGER NOT NULL DEFAULT 0);
-    INSERT INTO telegram_personal_account VALUES('primary','account-generation','connected');`);
-  accountSource();
   await poll(now,[]);
 }
 function accountPhoto(overrides={}) {
   return {sourceChatId:source,sourceMessageId:2001,sourceDate:now/1000,mediaGroupId:'',
     caption:'New photo https://other.example/signup',captionEntities:[],mediaKind:'photo',
     bytes:Buffer.from('personal-photo-one'),hasSpoiler:false,sourceMediaId:'personal-photo-one',
-    accountGeneration:'account-generation',relayRevision:'relay-revision',...overrides};
+    accountGeneration:'account-generation',sourceSelectedAt:now-5000,relayRevision:'relay-revision',...overrides};
 }
 
 function originalEmojiCaption() {
@@ -624,7 +659,7 @@ function originalEmojiCaption() {
   return {caption,entities,rewritten,expectedEntities};
 }
 
-test('bot custom emoji and formatting survive queued storage and reopening with only authorized URLs changed',async()=>{
+test('source custom emoji and formatting survive queued storage and reopening with only authorized URLs changed',async()=>{
   configure();const original=originalEmojiCaption();
   await poll(now,[photo(1,{caption:original.caption,caption_entities:original.entities})]);
   assert.equal(jobs().length,1);
@@ -638,7 +673,7 @@ test('bot custom emoji and formatting survive queued storage and reopening with 
   assert.deepEqual(call.parameters.reply_markup,{inline_keyboard:relayKeyboard()});
 });
 
-test('signed negative Bot custom emoji IDs remain exact strings through persistence and delivery',async()=>{
+test('signed negative source custom emoji IDs remain exact strings through persistence and delivery',async()=>{
   configure();const entities=[{type:'custom_emoji',offset:0,length:1,custom_emoji_id:'-9223372036854775808'}];
   await poll(now,[photo(1,{caption:'⭐ Original logo',caption_entities:entities})]);
   assert.equal(jobs().length,1);assert.equal(jobs()[0].status,'pending');
@@ -754,7 +789,7 @@ test('a successful reply with changed caption text warns even when custom emoji 
   assert.equal(telegram.calls.some(call=>call.method==='sendMessage'),false);
 });
 
-test('overlength Bot captions fail with a clear error instead of forwarding shortened text or emoji',async()=>{
+test('overlength source captions fail with a clear error instead of forwarding shortened text or emoji',async()=>{
   configure();const caption='😹'.repeat(1100);
   await poll(now,[photo(1,{caption,caption_entities:[{type:'custom_emoji',offset:0,length:2,custom_emoji_id:'100000000000000001'}]})]);
   assert.equal(jobs().length,1);assert.equal(jobs()[0].status,'failed');
@@ -1196,7 +1231,6 @@ test('busy and backoff preflight waits are persisted without duplicate media and
 
 test('a sixty second account lease defers preflight without consuming bounded waits or clearing the lease',async t=>{
   await botEditStillChanged({personal:true,t});
-  getSqlite().exec('ALTER TABLE telegram_personal_account ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0');
   getSqlite().prepare("UPDATE telegram_personal_account SET lease_until=? WHERE id='primary'").run(now+68000);
   personalEdit.results.push(
     {state:'busy',attempted:false,outcome:'unavailable',retryAt:now+68000},
@@ -1221,7 +1255,7 @@ test('a deferred account repair leaves the ordinary media queue free after the g
   await deliver(now+8000);await poll(now+9000,[photo(2)]);
   assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_send_at,now+11000);
   await deliver(now+11000);
-  assert.equal(sends().length,2);assert.equal(sends()[1].parameters.photo,'photo-2');
+  assert.equal(sends().length,2);assert.equal(Buffer.from(sends()[1].upload.bytes).toString(),'photo-2');
   assert.equal(personalEdit.calls.length,1);assert.equal(edits().length,1);
   assert.equal(jobs()[0].caption_edit_outcome,'account_waiting_1');assert.equal(jobs()[1].status,'sent');
 });
@@ -1461,7 +1495,7 @@ for(const busy of [false,true])test(`startup runs the independent blocked-post a
   const encoded=JSON.stringify(output[blockedIndex]);for(const secret of [token,ciphertext,String(source),String(target)])assert.equal(encoded.includes(secret),false);
 });
 
-test('captioned source channel_post updates use the same fixed links and destination channel support',async()=>{
+test('a selected account channel can send a captioned photo and fixed links to the destination channel',async()=>{
   configure();telegram.targetType='channel';
   const input=photo();const message={...input.message,chat:{id:source,type:'channel'}};
   await poll(now,[{update_id:input.update_id,channel_post:message}]);
@@ -1471,18 +1505,17 @@ test('captioned source channel_post updates use the same fixed links and destina
   assert.equal(sends()[0].parameters.caption.includes('source.example'),false);
 });
 
-test('captioned bot videos use sendVideo with the existing file ID without requiring a download',async()=>{
+test('captioned videos from a selected source send as verified account bytes using sendVideo',async()=>{
   configure();
-  media.onDownload=async()=>{throw new Error('Bot video forwarding must not require getFile or a media download');};
   const input=video(1,{caption:'Video offer https://original.example/register',
     caption_entities:[{type:'url',offset:12,length:33}]});
   await poll(now,[input]);
   assert.equal(jobs().length,1);assert.equal(jobs()[0].media_kind,'video');
   await deliver(now);
   assert.equal(sends().length,1);const call=sends()[0];
-  assert.equal(call.method,'sendVideo');assert.equal(call.parameters.video,'video-1');
+  assert.equal(call.method,'sendVideo');assert.equal(call.parameters.video,undefined);
   assert.equal(call.parameters.supports_streaming,true);
-  assert.equal(call.upload,undefined);assert.equal(call.parameters.caption,'Video offer https://365freebonus.com/');
+  assert.equal(call.upload.field,'video');assert.deepEqual(call.upload.bytes,Buffer.from('video-1'));assert.equal(call.parameters.caption,'Video offer https://365freebonus.com/');
   assert.deepEqual(call.parameters.reply_markup,{inline_keyboard:relayKeyboard()});
   assert.equal(call.parameters.parse_mode,undefined);assert.equal(jobs()[0].status,'sent');
 });
@@ -1507,7 +1540,7 @@ test('text-only and captionless photo, video and animation posts are not forward
   assert.equal(telegram.calls.some(call=>call.method==='sendMessage'),false);
 });
 
-test('same bot video identity is not resent with another caption',async()=>{
+test('same selected-source video identity is not resent with another caption',async()=>{
   configure();const first=video(1);
   await poll(now,[first]);await deliver(now);
   await poll(now+4000,[video(2,{caption:'A changed caption',video:first.message.video})]);
@@ -1532,7 +1565,7 @@ test('MYT date keys change at UTC 16:00 rather than UTC midnight',()=>{
 });
 
 const mytMidnight=Date.parse('2027-01-16T16:00:00.000Z');
-for(const kind of ['photo','video','animation'])test(`a new Bot ${kind} post may reuse yesterday's media once while old source messages stay consumed`,async()=>{
+for(const kind of ['photo','video','animation'])test(`a new selected-source ${kind} post may reuse yesterday's media once while old source messages stay consumed`,async()=>{
   const before=mytMidnight-120000,after=mytMidnight+1000;
   configure({startedAt:before-10000});
   const input=(id,at,extra={})=>kind==='video'?video(id,{date:at/1000,...extra}):kind==='animation'
@@ -1547,10 +1580,11 @@ for(const kind of ['photo','video','animation'])test(`a new Bot ${kind} post may
   assert.equal(new Set(getSqlite().prepare('SELECT day_key FROM telegram_relay_media_keys').all().map(row=>row.day_key)).size,2);
 });
 
-test('daily photo content identity spans Bot and personal sources without making caption text a duplicate key',async t=>{
+test('daily photo content identity spans two selected sources without treating matching captions as duplicate media',async t=>{
   await configureAccount(t);let clock=mytMidnight-120000;t.mock.method(Date,'now',()=>clock);
   await poll(clock,[]);
-  const first=accountPhoto({sourceDate:clock/1000});await relay.enqueuePersonalRelayMedia(first);await deliver(clock);
+  accountSource(source-1);
+  const first=accountPhoto({sourceChatId:source-1,sourceDate:clock/1000});await relay.enqueuePersonalRelayMedia(first);await deliver(clock);
   media.files.set('photo-1',first.bytes);media.files.set('photo-2',first.bytes);
   await poll(clock+4000,[photo(1,{date:(clock+4000)/1000,caption:'New words'})]);await deliver(clock+4000);
   assert.equal(sends().length,1);
@@ -1575,7 +1609,7 @@ test('a new personal post may reuse the prior day photo once but never replays t
   assert.equal(sends().length,2);assert.deepEqual(jobs().map(job=>job.status),['sent','sent']);
 });
 
-for(const kind of ['photo','video'])test(`a retried prepared Bot ${kind} must reclaim the dispatch day instead of duplicating a newly reserved post`,async()=>{
+for(const kind of ['photo','video'])test(`a retried prepared selected-source ${kind} must reclaim the dispatch day instead of duplicating a newly reserved post`,async()=>{
   const before=mytMidnight-120000,after=mytMidnight+1000;configure({startedAt:before-10000});
   const first=kind==='photo'?photo(1,{date:before/1000}):video(1,{date:before/1000});
   await poll(before,[first]);telegram.sends.push({ok:false,code:429,retryAfter:1});await deliver(before);
@@ -1626,7 +1660,8 @@ test('an explicit Telegram rejection before midnight releases provisional future
   telegram.sends.push({ok:false,code:400,retryAfter:0});await deliver(before);
   assert.equal(jobs()[0].status,'failed');
   assert.equal(getSqlite().prepare('SELECT COUNT(*) AS count FROM telegram_relay_media_keys WHERE day_key=?').get(relay.relayDayKey(after)).count,0);
-  await poll(after,[photo(2,{date:after/1000,photo:first.message.photo})]);await deliver(after);
+  const retryAt=Math.max(after,state().next_poll_at);
+  await poll(retryAt,[photo(2,{date:Math.floor(retryAt/1000),photo:first.message.photo})]);await deliver(retryAt);
   assert.equal(sends().length,2);assert.equal(jobs()[1].status,'sent');
 });
 
@@ -1642,7 +1677,7 @@ for(const existingStatus of ['sent','unknown'])test(`late-request day protection
   await relay.deliverTelegramRelayOnce(decrypt,()=>clock);await deliver(clock+4000);
   assert.equal(jobs()[0].status,'unknown');assert.equal(jobs()[1].status,existingStatus);
   assert.equal(getSqlite().prepare('SELECT outbox_id FROM telegram_relay_media_keys WHERE day_key=? AND media_key=?')
-    .get(relay.relayDayKey(clock),'file:photo:photo-unique-1').outbox_id,jobs()[1].id);
+    .get(relay.relayDayKey(clock),'account:photo:'+jobs()[0].file_unique_id).outbox_id,jobs()[1].id);
   assert.equal(sends().length,1);
 });
 
@@ -1660,7 +1695,7 @@ for(const cancelled of [false,true])test(`a late response after ${cancelled?'set
   await relay.deliverTelegramRelayOnce(decrypt,()=>clock);await deliver(clock+4000);
   assert.equal(jobs()[0].status,'unknown');assert.equal(jobs()[1].status,'cancelled');assert.equal(sends().length,1);
   assert.equal(getSqlite().prepare('SELECT outbox_id FROM telegram_relay_media_keys WHERE day_key=? AND media_key=?')
-    .get(relay.relayDayKey(clock),'file:photo:photo-unique-1').outbox_id,jobs()[0].id);
+    .get(relay.relayDayKey(clock),'account:photo:'+jobs()[0].file_unique_id).outbox_id,jobs()[0].id);
   assert.equal(getSqlite().prepare('SELECT outbox_id FROM telegram_relay_media_keys WHERE day_key=? AND media_key=?')
     .get(relay.relayDayKey(clock),'visual:photo:competing-copy-extra-alias').outbox_id,jobs()[0].id);
   await poll(clock+8000,[photo(3,{date:(clock+8000)/1000,photo:first.message.photo})]);await deliver(clock+8000);
@@ -1671,7 +1706,7 @@ test('same downloaded image under different Telegram file IDs and captions sends
   configure();media.files.set('photo-1',Buffer.from('shared-image'));media.files.set('photo-2',Buffer.from('shared-image'));
   await poll(now,[photo(1),photo(2,{caption:'Completely different caption'})]);
   await deliver(now);await deliver(now+3000);
-  assert.equal(sends().length,1);assert.deepEqual(jobs().map(job=>job.status),['sent','cancelled']);
+  assert.equal(sends().length,1);assert.deepEqual(jobs().map(job=>job.status),['sent']);
   assert.ok(state().skipped_count>=1);
 });
 
@@ -1680,7 +1715,7 @@ test('an uncertain image transmission reserves its image identity for the same M
   await poll(now,[photo(1)]);telegram.sends.push(null);await deliver(now);
   assert.equal(jobs()[0].status,'unknown');closeDatabase();
   await poll(now+4000,[photo(2,{caption:'Retry via another caption'})]);await deliver(now+4000);
-  assert.equal(sends().length,1);assert.deepEqual(jobs().map(job=>job.status),['unknown','cancelled']);
+  assert.equal(sends().length,1);assert.deepEqual(jobs().map(job=>job.status),['unknown']);
 });
 
 test('personal-account photos are multipart uploaded by the bot with rewritten links and original keyboards removed',async t=>{
@@ -1768,12 +1803,12 @@ test('personal-account enqueue rejects unselected, departed, stale-account and s
 
 test('personal-account selection and activation boundaries consume old media without importing history',async t=>{
   await configureAccount(t);accountSource(source,{selectedAt:now});
-  assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({sourceDate:now/1000-1})),true);
+  assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({sourceDate:now/1000-1,sourceSelectedAt:now})),true);
   assert.equal(jobs().length,0);
   accountSource(source,{selectedAt:now-60_000});
-  assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({sourceDate:now/1000-20})),true);
+  assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({sourceDate:now/1000-20,sourceSelectedAt:now-60_000})),true);
   assert.equal(jobs().length,0,'relay activation boundary also excludes historical media');
-  assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({sourceDate:now/1000})),true);
+  assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({sourceDate:now/1000,sourceSelectedAt:now-60_000})),true);
   assert.equal(jobs().length,1);
 });
 
@@ -1786,13 +1821,13 @@ test('personal-account text only, empty media, captionless media and destination
   assert.equal(jobs().length,0);await deliver(now);assert.equal(sends().length,0);
 });
 
-test('deselecting a queued personal source cancels its job and releases stored media without affecting bot jobs',async t=>{
+test('deselecting a queued source releases stored media and preserves other selected sources',async t=>{
   await configureAccount(t);assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto()),true);
-  await poll(now+1000,[photo()]);accountSource(source,{selected:0});
+  accountSource(source-1);await poll(now+1000,[photo(1,{chat:{id:source-1}})]);accountSource(source,{selected:0});
   await deliver(now+1000);
   assert.deepEqual(jobs().map(job=>job.status),['cancelled','sent']);
   assert.equal(jobs()[0].media_bytes,null);assert.equal(sends().length,1);
-  assert.equal(sends()[0].parameters.photo,'photo-1');
+  assert.equal(Buffer.from(sends()[0].upload.bytes).toString(),'photo-1');
 });
 
 test('disconnecting a queued personal account cancels its media before the bot can send',async t=>{
@@ -1822,10 +1857,10 @@ test('a personal album still skips repeated photo content even under a different
   assert.equal(jobs().length,1);assert.equal(sends().length,1);
 });
 
-test('the same caption from Bot and personal sources permits different photo content from both sources',async t=>{
+test('the same caption permits different photos from two selected sources',async t=>{
   await configureAccount(t);const caption='Same caption https://source.example/offer';
   assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto({caption})),true);
-  await poll(now+1000,[photo(1,{caption})]);assert.equal(jobs().length,2);
+  accountSource(source-1);await poll(now+1000,[photo(1,{caption,chat:{id:source-1}})]);assert.equal(jobs().length,2);
   await deliver(now+1000);await deliver(now+4000);
   assert.equal(sends().length,2);assert.ok(jobs().every(job=>job.status==='sent'));
   assert.equal(sends()[0].parameters.caption,sends()[1].parameters.caption);
@@ -1838,7 +1873,7 @@ test('same personal photo across selected channels is deduplicated independently
   assert.equal(jobs().length,1);await deliver(now);assert.equal(sends().length,1);
 });
 
-test('bot and personal account sources share the same persistent media-content deduplication ledger',async t=>{
+test('the account media-content deduplication ledger persists across an overlapping account scan',async t=>{
   await configureAccount(t);media.files.set('photo-1',accountPhoto().bytes);
   await poll(now+1000,[photo()]);await deliver(now+1000);
   assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto()),true);
@@ -1848,11 +1883,11 @@ test('bot and personal account sources share the same persistent media-content d
   assert.equal(jobs().length,1);
 });
 
-test('queued personal media also prevents a duplicate bot upload before the personal job sends',async t=>{
+test('a pending account upload reserves the matching image before dispatch',async t=>{
   await configureAccount(t);assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto()),true);
   media.files.set('photo-1',accountPhoto().bytes);await poll(now+1000,[photo()]);
   await deliver(now+1000);await deliver(now+4000);
-  assert.equal(sends().length,1);assert.deepEqual(jobs().map(job=>job.status),['sent','cancelled']);
+  assert.equal(sends().length,1);assert.deepEqual(jobs().map(job=>job.status),['sent']);
 });
 
 test('personal media queue capacity applies backpressure instead of acknowledging media that cannot be stored',async t=>{
@@ -1871,9 +1906,9 @@ test('personal enqueue revalidates source and settings after asynchronous media 
   assert.equal(await relay.enqueuePersonalRelayMedia(accountPhoto()),false);assert.equal(jobs().length,0);
 });
 
-test('bot delivery rechecks settings after downloading media and never sends to a stale target',async()=>{
+test('changing destination after enqueue cancels the original without sending to either target',async()=>{
   configure();await poll(now,[photo()]);
-  media.onDownload=async()=>{getSqlite().prepare("UPDATE telegram_promotion_settings SET relay_revision='new-destination' WHERE id='primary'").run();return Buffer.from('downloaded');};
+  getSqlite().exec("UPDATE telegram_promotion_settings SET relay_revision='new-destination',relay_chat_id='@otherdestination'");
   await deliver(now);assert.equal(sends().length,0);assert.equal(jobs()[0].status,'cancelled');
   assert.equal(state().send_lease_until,0);
 });
@@ -1927,13 +1962,16 @@ test('v18 upgrade preserves settings and PIN while seeding permanent image ident
   const vaultBefore={...db.prepare("SELECT * FROM notes_vault_settings WHERE id='primary'").get()};
   const stateBefore={...db.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get()};
   const sentId=jobs()[0].id;
+  // v18 posts came from the bot and held its file identifiers directly.
+  db.prepare('UPDATE telegram_relay_outbox SET file_id=?,file_unique_id=? WHERE id=?')
+    .run(original.message.photo[0].file_id,original.message.photo[0].file_unique_id,sentId);
   db.exec('DROP INDEX telegram_relay_caption_edits; DROP TABLE telegram_relay_media_keys');
   for(const column of ['origin','account_generation','media_bytes','content_hash','visual_hash','media_prepared','mime_type','caption_entities','caption_edit_attempted_at','caption_edit_outcome','caption_edit_recheck_count']) {
     db.exec(`ALTER TABLE telegram_relay_outbox DROP COLUMN ${column}`);
   }
   db.exec('PRAGMA user_version=18');closeDatabase();
   const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual({...migrated.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()},settingsBefore);
   assert.deepEqual({...migrated.prepare("SELECT * FROM notes_vault_settings WHERE id='primary'").get()},vaultBefore);
   assert.deepEqual({...migrated.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get()},stateBefore);
@@ -1943,7 +1981,7 @@ test('v18 upgrade preserves settings and PIN while seeding permanent image ident
   await deliver(now+4000);assert.equal(sends().length,1);assert.equal(jobs().length,2);
 });
 
-test('v19 upgrade preserves queued media bytes, permanent identities, settings and PIN while permitting videos',async t=>{
+test('v19 upgrade retains sent history and identities while retiring queued media without selection evidence',async t=>{
   await configureAccount(t);
   await relay.enqueuePersonalRelayMedia(accountPhoto());await deliver(now);
   await relay.enqueuePersonalRelayMedia(accountPhoto({sourceMessageId:2002,mediaGroupId:'pending-album',
@@ -1951,12 +1989,15 @@ test('v19 upgrade preserves queued media bytes, permanent identities, settings a
   await poll(now+1000,[photo(1)]);
   const db=getSqlite();
   db.prepare("INSERT INTO notes_vault_settings(id,pin_hash,revision,created_at,updated_at) VALUES('primary','retained-pin-hash','retained-vault',21,22)").run();
-  const rowsBefore=jobs().map(({caption_entities,...row})=>({...row,caption_watch_next_at:0}));
+  const rowsBefore=jobs().map(({caption_entities,...row})=>({
+    ...row,source_selected_at:0,caption_watch_next_at:0,
+    ...(row.status==='pending'?{status:'cancelled',media_bytes:null}:{}),
+  }));
   const keysBefore=db.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY media_key').all().map(row=>({...row}));
   const settingsBefore={...db.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()};
   const stateBefore={...db.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get()};
   const vaultBefore={...db.prepare("SELECT * FROM notes_vault_settings WHERE id='primary'").get()};
-  const columns=db.prepare('PRAGMA table_info(telegram_relay_outbox)').all().map(row=>row.name).filter(name=>!name.startsWith('caption_watch_')&&!['mime_type','caption_entities','caption_edit_attempted_at','caption_edit_outcome','caption_edit_recheck_count','source_version','source_content_hash','caption_metadata_recovery_count'].includes(name));
+  const columns=db.prepare('PRAGMA table_info(telegram_relay_outbox)').all().map(row=>row.name).filter(name=>!name.startsWith('caption_watch_')&&!['mime_type','caption_entities','caption_edit_attempted_at','caption_edit_outcome','caption_edit_recheck_count','source_version','source_content_hash','caption_metadata_recovery_count','source_selected_at'].includes(name));
   restoreLegacyMediaKeys(db);
   db.exec(`BEGIN IMMEDIATE;
     CREATE TABLE telegram_relay_outbox_v19 (
@@ -1980,7 +2021,7 @@ test('v19 upgrade preserves queued media bytes, permanent identities, settings a
   assert.throws(()=>db.prepare(`INSERT INTO telegram_relay_outbox(source_chat_id,source_message_id,fingerprint,
     queued_at,revision,media_kind,file_id,file_unique_id,caption) VALUES(? ,9999,'before-video',?,'relay-revision','video','v','vu','Video')`).run(source,now),/CHECK/);
   closeDatabase();const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(({caption_entities,...row})=>({...row})),rowsBefore);
   assert.ok(jobs().every(row=>row.caption_entities===''));
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY media_key').all().map(row=>({...row})),keysBefore);
@@ -2012,7 +2053,7 @@ test('v20 upgrade marks unavailable legacy caption entities without changing job
   restoreLegacyMediaKeys(db);
   db.exec('DROP INDEX telegram_relay_caption_edits; ALTER TABLE telegram_relay_outbox DROP COLUMN caption_edit_attempted_at; ALTER TABLE telegram_relay_outbox DROP COLUMN caption_edit_outcome; ALTER TABLE telegram_relay_outbox DROP COLUMN caption_entities; PRAGMA user_version=20');
   closeDatabase();const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(({caption_entities,...row})=>({...row})),beforeJobs);
   assert.ok(jobs().every(row=>row.caption_entities===''),'old queues mark unavailable original custom emoji metadata instead of fabricating an empty entity list');
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY media_key').all().map(row=>({...row})),beforeKeys);
@@ -2041,7 +2082,7 @@ test('v21 upgrade preserves sent messages, pending media, identities, settings a
   restoreLegacyMediaKeys(db);
   db.exec('DROP INDEX telegram_relay_caption_edits; ALTER TABLE telegram_relay_outbox DROP COLUMN caption_edit_attempted_at; ALTER TABLE telegram_relay_outbox DROP COLUMN caption_edit_outcome; PRAGMA user_version=21');
   closeDatabase();const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(({caption_edit_attempted_at,caption_edit_outcome,...row})=>({...row})),beforeJobs);
   assert.ok(jobs().every(row=>row.caption_edit_attempted_at===0&&row.caption_edit_outcome===''));
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY media_key').all().map(row=>({...row})),beforeKeys);
@@ -2068,7 +2109,7 @@ test('v22 upgrade removes only album uniqueness and preserves messages, media ke
   restoreLegacyMediaKeys(db);
   db.exec("DROP INDEX telegram_relay_album; CREATE UNIQUE INDEX telegram_relay_album ON telegram_relay_outbox(source_chat_id,media_group_id) WHERE media_group_id<>''; PRAGMA user_version=22");
   closeDatabase();const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(row=>({...row})),beforeJobs);
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY media_key').all().map(row=>({...row})),beforeKeys);
   assert.deepEqual({...migrated.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()},beforeSettings);
@@ -2084,7 +2125,7 @@ test('v22 upgrade removes only album uniqueness and preserves messages, media ke
   assert.equal(jobs().length,3,'permanent media identities still prevent an already sent photo from being requeued');
 });
 
-test('v23 upgrade dates every legacy key without changing outbox data, cursors, media bytes, PIN or sequence',async t=>{
+test('v23 upgrade dates all legacy keys and retains in-flight bytes, cursors, PIN and sequence',async t=>{
   await configureAccount(t);const db=getSqlite(),before=mytMidnight-2000,after=mytMidnight+2000;
   const insert=db.prepare(`INSERT INTO telegram_relay_outbox(id,source_chat_id,source_message_id,fingerprint,queued_at,revision,
     media_kind,file_id,file_unique_id,caption,caption_entities,status,sent_at,message_id,media_bytes,origin,account_generation,lease_until)
@@ -2095,7 +2136,7 @@ test('v23 upgrade dates every legacy key without changing outbox data, cursors, 
   insert.run(104,source,2104,'sending-fingerprint',before,'legacy-file-4','legacy-unique-4','sending',null,null,Buffer.from('in-flight-media-bytes'),after);
   db.prepare("INSERT INTO notes_vault_settings(id,pin_hash,revision,created_at,updated_at) VALUES('primary','v23-pin','v23-vault',61,62)").run();
   db.prepare("UPDATE sqlite_sequence SET seq=9200 WHERE name='telegram_relay_outbox'").run();
-  const beforeJobs=jobs().map(row=>({...row}));
+  const beforeJobs=jobs().map(row=>({...row,...(row.id===102?{status:'cancelled',media_bytes:null}:{})}));
   const beforeSettings={...db.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()};
   const beforeState={...db.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get()};
   const beforePin={...db.prepare("SELECT * FROM notes_vault_settings WHERE id='primary'").get()};
@@ -2105,7 +2146,7 @@ test('v23 upgrade dates every legacy key without changing outbox data, cursors, 
   const legacy=[['legacy-sent-key',101],['legacy-pending-key',102],['legacy-unknown-key',103],['legacy-sending-key',104],['orphan-legacy-key',99999]];
   for(const [key,id] of legacy)db.prepare('INSERT INTO telegram_relay_media_keys(media_key,outbox_id) VALUES(?,?)').run(key,id);
   db.exec('PRAGMA user_version=23');closeDatabase();const migrated=getSqlite();
-  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(row=>({...row})),beforeJobs);
   assert.deepEqual({...migrated.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()},beforeSettings);
   assert.deepEqual({...migrated.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get()},beforeState);
@@ -2139,33 +2180,28 @@ test('v24 upgrade adds a zero recovery counter without changing existing media, 
   const db=getSqlite(),before=jobs().map(({caption_edit_recheck_count,...row})=>({...row}));
   const keys=db.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY day_key,media_key').all().map(row=>({...row}));
   const runtime={...state()};db.exec('ALTER TABLE telegram_relay_outbox DROP COLUMN caption_edit_recheck_count; PRAGMA user_version=24');
-  closeDatabase();const migrated=getSqlite();assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  closeDatabase();const migrated=getSqlite();assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(({caption_edit_recheck_count,...row})=>({...row})),before);
   assert.ok(jobs().every(job=>job.caption_edit_recheck_count===0));assert.deepEqual({...state()},runtime);
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY day_key,media_key').all().map(row=>({...row})),keys);
 });
 
-test('a full bot queue retains the source update until capacity is available and then queues it exactly once',async()=>{
-  configure();await poll(now,[]);
-  getSqlite().exec(`WITH RECURSIVE numbers(n) AS (
-      VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<128
-    ) INSERT INTO telegram_relay_outbox(source_chat_id,source_message_id,fingerprint,queued_at,revision,
-      media_kind,file_id,file_unique_id,caption,next_attempt_at)
-    SELECT -1009876543,n,'capacity-'||n,${now},'relay-revision','photo','capacity-file-'||n,
-      'capacity-identity-'||n,'Existing queued photo',${now} FROM numbers;`);
-  const incoming=photo(900);
-  await poll(now+1000,[incoming]);
-  assert.equal(jobs().length,128);assert.equal(state().next_offset,incoming.update_id,
-    'the full queue must not acknowledge the unqueued update');
-  assert.equal(jobs().some(job=>job.source_message_id===incoming.message.message_id),false);
-  getSqlite().prepare("UPDATE telegram_relay_outbox SET status='cancelled' WHERE id=(SELECT MIN(id) FROM telegram_relay_outbox)").run();
-  await poll(now+2000,[incoming]);
-  assert.equal(telegram.polls.at(-1).offset,incoming.update_id);
-  assert.equal(jobs().length,129);assert.equal(state().next_offset,incoming.update_id+1);
-  assert.equal(jobs().filter(job=>job.source_message_id===incoming.message.message_id).length,1);
+test('a full account queue returns backpressure and accepts the message once capacity opens',async t=>{
+  await configureAccount(t);
+  const db=getSqlite();
+  db.exec(`WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<128)
+    INSERT INTO telegram_relay_outbox(source_chat_id,source_message_id,fingerprint,queued_at,revision,media_kind,file_id,file_unique_id,caption,next_attempt_at,
+      origin,account_generation,source_selected_at)
+    SELECT ${source},n,'capacity-'||n,${now},'relay-revision','photo','','identity-'||n,'Existing photo',${now},
+      'account','account-generation',${now-5000} FROM numbers;`);
+  const incoming=accountPhoto();
+  assert.equal(await relay.enqueuePersonalRelayMedia(incoming),false);
+  assert.equal(jobs().length,128);
+  db.exec("UPDATE telegram_relay_outbox SET status='cancelled' WHERE id=(SELECT MIN(id) FROM telegram_relay_outbox)");
+  assert.equal(await relay.enqueuePersonalRelayMedia(incoming),true);
+  assert.equal(await relay.enqueuePersonalRelayMedia(incoming),true);
+  assert.equal(jobs().filter(job=>job.source_message_id===incoming.sourceMessageId).length,1);
   assert.equal(jobs().filter(job=>job.status==='pending').length,128);
-  await poll(now+3000,[incoming]);
-  assert.equal(jobs().length,129);assert.equal(sends().length,0);
 });
 
 
@@ -2193,7 +2229,7 @@ test('late added captions queue photos, videos and GIF exactly once using origin
   assert.equal(sends().length,3);
 });
 
-test('bot caption edits update pending original media before daily dedup and keep all media keys',async()=>{
+test('account caption edits update pending original media before daily dedup and keep all media keys',async()=>{
   configure();const input=photo();await poll(now,[input]);
   const keys=getSqlite().prepare('SELECT * FROM telegram_relay_media_keys').all();
   await poll(now+1000,[edited(2,input.message,{caption:'Updated ⭐ text',caption_entities:[{type:'bold',offset:0,length:7}]})]);
@@ -2286,13 +2322,11 @@ test('invalid newest source revision supersedes queued work and older in-flight 
   assert.match(jobs()[0].last_error,/未能完整验证/);await deliver(now+8000);assert.equal(personalEdit.calls.length,1);
 });
 
-test('bot protection and media changes invalidate pending source edits without resending originals',async()=>{
-  configure();const input=photo();await poll(now,[input]);await deliver();
-  await poll(now+1000,[edited(2,input.message,{caption:'Valid new caption'})]);assert.equal(sourceEdits()[0].status,'pending');
-  await poll(now+2000,[edited(3,input.message,{has_protected_content:true})]);assert.equal(sourceEdits()[0].status,'superseded');
-  await deliver(now+4000);assert.equal(personalEdit.calls.length,0);assert.equal(sends().length,1);
-  await poll(now+5000,[edited(4,input.message,{photo:[{file_id:'different',file_unique_id:'different-id',width:800,height:600}]})]);
-  assert.match(jobs()[0].source_content_hash,/invalid:/);assert.equal(jobs().length,1);
+test('a Bot event cannot alter the caption of a sent account post with identical message IDs',async t=>{
+  await configureAccount(t);const input=accountPhoto();await relay.enqueuePersonalRelayMedia(input);await deliver();
+  relay.observeRelaySourceCaption({...input,origin:'bot',caption:'Unverified caption'});
+  await deliver(now+4000);
+  assert.equal(sourceEdits().length,0);assert.equal(jobs()[0].source_version,0);assert.equal(sends().length,1);
 });
 
 test('expired source edit has visible latest-version warning and cannot retry its uncertain mutation',async t=>{
@@ -2308,7 +2342,7 @@ test('schema27 additively preserves v26 source identities, metadata repair termi
   const db=getSqlite(),before=jobs().map(({source_version,source_content_hash,...job})=>({...job}));
   const keys=db.prepare('SELECT * FROM telegram_relay_media_keys').all().map(row=>({...row}));
   db.exec('DROP TABLE telegram_relay_source_edits; DROP TABLE telegram_personal_source_posts; ALTER TABLE telegram_relay_outbox DROP COLUMN source_version; ALTER TABLE telegram_relay_outbox DROP COLUMN source_content_hash; PRAGMA user_version=26');
-  closeDatabase();const migrated=getSqlite();assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  closeDatabase();const migrated=getSqlite();assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(({source_version,source_content_hash,...job})=>({...job})),before);
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys').all().map(row=>({...row})),keys);
   assert.equal(jobs()[0].source_version,0);assert.equal(jobs()[0].source_content_hash,'');
@@ -2322,13 +2356,13 @@ test('invalid source change during initial media RPC preserves latest warning af
   await deliver(now+4000);assert.match(jobs()[0].last_error,/未能完整验证/);assert.equal(sends().length,1);
 });
 
-test('invalid source change during media preparation submits no Telegram request and preserves bytes for correction',async t=>{
+test('an unprepared account job cannot use its stored Bot file ID, even after a caption correction',async t=>{
   await configureAccount(t);await relay.enqueuePersonalRelayMedia(accountPhoto());
-  getSqlite().prepare("UPDATE telegram_relay_outbox SET media_prepared=0,file_id='synthetic-download' WHERE id=?").run(jobs()[0].id);
-  media.onIdentity=()=>{observeAccount({caption:'x'.repeat(1025)});};
-  await deliver();assert.equal(sends().length,0);assert.equal(jobs()[0].status,'pending');assert.ok(jobs()[0].media_bytes.length);
-  media.onIdentity=null;observeAccount({caption:'Corrected after preparation'});await deliver(now+4000);
-  assert.equal(sends().length,1);assert.equal(sends()[0].parameters.caption,'Corrected after preparation');
+  getSqlite().exec("UPDATE telegram_relay_outbox SET media_prepared=0,file_id='unverified-bot-file'");
+  await deliver();
+  assert.equal(sends().length,0);assert.equal(jobs()[0].status,'cancelled');assert.equal(jobs()[0].media_bytes,null);
+  observeAccount({caption:'Corrected caption'});await deliver(now+4000);
+  assert.equal(sends().length,0);assert.equal(jobs()[0].status,'cancelled');
 });
 
 test('source-edit preflight backoff preserves known custom-loss evidence and permits only one actual edit',async t=>{
@@ -2431,7 +2465,7 @@ test('schema28 adds only a zero metadata recovery budget while preserving source
     vault:{...db.prepare("SELECT * FROM notes_vault_settings WHERE id='primary'").get()},
     settings:{...db.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()}};
   db.exec('ALTER TABLE telegram_relay_outbox DROP COLUMN caption_metadata_recovery_count; PRAGMA user_version=27');closeDatabase();
-  const migrated=getSqlite();assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,38);
+  const migrated=getSqlite();assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,40);
   assert.deepEqual(jobs().map(({caption_metadata_recovery_count,...row})=>({...row})),snapshots.outbox);
   assert.ok(jobs().every(job=>job.caption_metadata_recovery_count===0));assert.deepEqual({...state()},snapshots.state);
   assert.deepEqual(migrated.prepare('SELECT * FROM telegram_relay_media_keys ORDER BY day_key,media_key').all().map(row=>({...row})),snapshots.keys);
@@ -2442,7 +2476,6 @@ test('schema28 adds only a zero metadata recovery budget while preserving source
 
 async function readyRecurringWatch(t) {
   await configureAccount(t);
-  getSqlite().exec('ALTER TABLE telegram_personal_account ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0; ALTER TABLE telegram_personal_account ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
   await relay.enqueuePersonalRelayMedia(accountPhoto());await deliver();
   const job=jobs()[0];
   getSqlite().prepare(`INSERT INTO telegram_personal_source_posts(source_chat_id,source_message_id,account_generation,
@@ -2571,7 +2604,7 @@ test('overlapping caption windows let B proceed after A fails and check each cop
   await deliver(now+79000);
   assert.deepEqual(personalEdit.freshCalls.map(call=>call.outboxId),[a.id,b.id,b.id,a.id]);
   const windows=captionWindows();assert.equal(windows.length,2);
-  assert.ok(windows.every(row=>row.status==='active'&&row.expires_at-row.started_at===20*60_000));
+  assert.ok(windows.every(row=>row.status==='active'&&row.expires_at-row.started_at===60*60_000));
   assert.deepEqual(windows.map(row=>row.verified_count),[1,2]);
   assert.deepEqual(windows.map(row=>[row.started_at,row.expires_at]),originalDeadlines);
   assert.equal(sends().length,2);assert.equal(jobs().filter(job=>job.status==='sent').length,2);
@@ -2595,7 +2628,7 @@ test('an item lease defers only A while the free account checks B without replay
   assert.equal(sends().length,2);
 });
 
-test('independent copy windows survive restart and expire after twenty minutes without renewal or media replay',async t=>{
+test('independent copy windows survive restart and expire after sixty minutes without renewal or media replay',async t=>{
   await readySerialCycle(t);
   personalEdit.watchResults.push({state:'ok',attempted:false,outcome:'preserved'});await deliver(now+8000);
   personalEdit.watchResults.push({state:'ok',attempted:false,outcome:'preserved'});await deliver(now+19000);
@@ -2659,99 +2692,65 @@ test('one copy source backoff leaves other checks and media runnable without rea
   assert.equal(sends().length,3);
 });
 
-test('Bot update drain evidence is stamped only by a successful empty batch and revoked on failures',async()=>{
-  configure();await poll(now,[photo(1)]);
-  assert.equal(state().bot_updates_drained_at,0);assert.equal(state().bot_updates_gap,0);
-  await deliver();await poll(now+2000);
-  assert.equal(state().bot_updates_drained_at,now+2000);
-  await poll(now+4000,[photo(2)]);assert.equal(state().bot_updates_drained_at,0);
-  await poll(now+6000);assert.equal(state().bot_updates_drained_at,now+6000);
-  await poll(now+8000,{ok:false,code:502,retryAfter:0});assert.equal(state().bot_updates_drained_at,0);
-  await poll(now+70000);assert.equal(state().bot_updates_drained_at,now+70000);
-});
-
-async function readyMixedSerial(t) {
-  await configureAccount(t);await poll(now+1000,[photo(91)]);await deliver(now+1000);
-  await relay.enqueuePersonalRelayMedia(accountPhoto());await deliver(now+5000);
-  const accountJob=jobs()[1];
-  getSqlite().exec('ALTER TABLE telegram_personal_account ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0; ALTER TABLE telegram_personal_account ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
-  getSqlite().prepare(`INSERT INTO telegram_personal_source_posts(source_chat_id,source_message_id,account_generation,
-    relay_revision,selected_at,source_date,media_id_hash,revision_hash,checked_at) VALUES(?,?,'account-generation','relay-revision',?,?,?,'snapshot',?)`)
-    .run(source,accountJob.source_message_id,now-5000,now/1000,accountJob.file_unique_id,now);
-  recurringWatchTest=true;getSqlite().exec('UPDATE telegram_promotion_settings SET relay_caption_serial_enabled=1');
-  return jobs();
-}
-
-test('mixed Bot and account windows drain events and independently verify both copies without replay',async t=>{
-  const [bot,account]=await readyMixedSerial(t);
-  await deliver(now+9000);assert.equal(personalEdit.freshCalls.length,0);assert.equal(personalEdit.watchCalls.length,0);
-  assert.equal(captionWindows().find(row=>row.outbox_id===bot.id).last_reason,'bot_updates_pending');
-  const edited=photo(91,{caption:'Latest Bot event copy https://other.example/offer'}).message;
-  await poll(now+10000,[{update_id:92,edited_channel_post:edited}]);
-  assert.equal(sourceEdits().at(-1).outbox_id,bot.id);assert.equal(state().bot_updates_drained_at,0);
-  await poll(now+11000);
-  personalEdit.results.push({state:'ok',attempted:true,outcome:'preserved'});await deliver(now+15000);
-  assert.equal(personalEdit.calls[0].messageId,bot.message_id);
-  personalEdit.watchResults.push(...Array.from({length:2},()=>({state:'ok',attempted:false,outcome:'preserved'})));
-  await deliver(now+26000);await deliver(now+37000);await deliver(now+47000);
-  assert.deepEqual(personalEdit.freshCalls.map(call=>call.outboxId),[account.id]);
-  assert.deepEqual(personalEdit.watchCalls.map(call=>call.messageId).toSorted((a,b)=>a-b),[bot.message_id,account.message_id].toSorted((a,b)=>a-b));
-  assert.equal(captionWindows().filter(row=>row.status==='active'&&row.verified_count===1).length,2);
-  assert.equal(captionWindows().find(row=>row.outbox_id===bot.id&&row.source_version===0).status,'superseded');
-  assert.equal(sends().length,2);
-});
-
-test('a new Bot source version during target readback cannot verify the superseded copy window',async t=>{
-  const [bot,account]=await readyMixedSerial(t);await deliver(now+9000);
-  getSqlite().prepare('UPDATE telegram_relay_caption_watch_windows SET retry_at=? WHERE outbox_id=?').run(now+100000,account.id);
-  await poll(now+10000);
-  personalEdit.watchResults.push(()=>{
-    relay.observeRelaySourceCaption({sourceChatId:source,sourceMessageId:bot.source_message_id,sourceDate:now/1000,
-      mediaKind:'photo',sourceMediaId:bot.file_unique_id,caption:'New Bot version during readback',captionEntities:[],origin:'bot',relayRevision:'relay-revision'});
-    return {state:'ok',attempted:false,outcome:'preserved'};
-  });
-  await deliver(now+15000);
-  assert.equal(personalEdit.watchCalls[0].messageId,bot.message_id);
-  assert.notEqual(jobs()[0].caption_watch_outcome,'consistent');
-  assert.equal(captionWindows().find(row=>row.outbox_id===bot.id&&row.source_version===0).status,'superseded');
-  assert.equal(captionWindows().find(row=>row.outbox_id===bot.id&&row.source_version===1).verified_count,0);
-  assert.equal(sourceEdits().at(-1).status,'pending');assert.equal(sends().length,2);
-});
-
-for(const gap of ['missing-baseline','retention'])test('Bot '+gap+' update gaps pause the focused caption without replay or automatic clearing',async()=>{
-  configure();await poll(now,[photo(1)]);await deliver();recurringWatchTest=true;
-  getSqlite().exec('UPDATE telegram_promotion_settings SET relay_caption_serial_enabled=1');
-  if(gap==='missing-baseline')getSqlite().exec('UPDATE telegram_relay_state SET last_polled_at=0');
-  const at=gap==='retention'?now+25*60*60_000:now+4000;
-  await poll(at);assert.equal(state().bot_updates_gap,1);
-  const before=jobs().map(job=>({id:job.id,status:job.status,message_id:job.message_id}));
-  await deliver(at);
-  if(gap==='missing-baseline')assert.match(jobs()[0].caption_watch_last_error,/断线|遗漏|保留|核实|更新/);
-  else assert.ok(captionWindows().every(row=>row.status==='historical'&&row.expires_at<=at));
-  assert.equal(personalEdit.freshCalls.length,0);assert.equal(personalEdit.watchCalls.length,0);
-  assert.equal(edits().length,0);assert.equal(sends().length,1);
-  await poll(at+2000);assert.equal(state().bot_updates_gap,1);
-  assert.deepEqual(jobs().map(job=>({id:job.id,status:job.status,message_id:job.message_id})),before);
-  const savedOffset=state().next_offset;closeDatabase();
-  assert.equal(state().bot_updates_gap,1);assert.equal(state().next_offset,savedOffset);
-  assert.deepEqual(jobs().map(job=>({id:job.id,status:job.status,message_id:job.message_id})),before);
-});
-
-test('without a personal account, each Bot window retains its independent one-shot Bot API restoration',async()=>{
-  configure();await poll(now,[photo(1),photo(2)]);await deliver();await deliver(now+4000);
-  getSqlite().prepare('UPDATE telegram_relay_outbox SET last_error=?').run('Telegram 返回的文案与提交原文不一致，请检查原消息格式。该消息不会自动重发。');
-  getSqlite().exec('UPDATE telegram_promotion_settings SET relay_caption_serial_enabled=1');recurringWatchTest=true;
-  await deliver(now+8000);assert.equal(edits().length,0);
-  await poll(now+9000);await deliver(now+14000);
-  await poll(now+20000);await deliver(now+25000);
-  assert.equal(edits().length,2);
-  assert.deepEqual(edits().map(call=>call.parameters.message_id).toSorted((a,b)=>a-b),jobs().map(job=>job.message_id).toSorted((a,b)=>a-b));
-  assert.ok(jobs().every(job=>job.caption_edit_attempted_at>0));assert.equal(sends().length,2);
-  assert.equal(personalEdit.freshCalls.length,0);
-  assert.ok(captionWindows().every(row=>row.status==='active'&&row.verified_count===0));
+test('old Bot-sourced messages retain their history and cannot start a new caption mutation',async()=>{
+  configure();await poll(now,[photo(),photo(2)]);await deliver();await deliver(now+4000);
+  const db=getSqlite();db.exec("UPDATE telegram_relay_outbox SET origin='bot',source_selected_at=0,account_generation='',last_error='Telegram 返回的文案与提交原文不一致，请检查原消息格式。该消息不会自动重发。'");
+  const history=jobs().map(job=>[job.id,job.message_id,job.status]);
+  recurringWatchTest=true;db.exec('UPDATE telegram_promotion_settings SET relay_caption_serial_enabled=1');
+  for(const at of [8000,20000,60000,180000]){await poll(now+at);await deliver(now+at);}
+  assert.deepEqual(jobs().map(job=>[job.id,job.message_id,job.status]),history);
+  assert.equal(edits().length,0);assert.equal(sends().length,2);assert.equal(telegram.polls.length,0);
+  assert.equal(personalEdit.calls.length,0);assert.equal(personalEdit.watchCalls.length,0);
+  assert.ok(captionWindows().every(row=>row.status!=='active'));
 });
 
 test('target verification distinguishes transient member API failure from denied permissions',async()=>{
   configure();telegram.onRequest=(method)=>method==='getChatMember'?{ok:false,code:502,retryAfter:0}:undefined;
   await poll();assert.match(state().last_error,/暂时无法验证/);assert.doesNotMatch(state().last_error,/管理员/);
+});
+
+test('only a matching live personal observation can reauthorize a historical sent caption', async t => {
+  await configureAccount(t);
+  const input = accountPhoto();
+  await relay.enqueuePersonalRelayMedia(input);
+  await deliver(now);
+  const db = getSqlite();
+  db.exec("UPDATE telegram_relay_outbox SET source_selected_at=0");
+  const observation = { ...input, origin: 'account', caption: 'Current verified source caption' };
+  for (const invalid of [
+    { origin: 'bot' },
+    { accountGeneration: 'disconnected-session' },
+    { sourceChatId: target },
+    { sourceSelectedAt: input.sourceSelectedAt - 1 },
+    { sourceDate: Math.floor(input.sourceSelectedAt / 1000) - 1 },
+    { sourceMediaId: 'another-media-id' },
+    { mediaKind: 'animation' },
+  ]) {
+    relay.observeRelaySourceCaption({ ...observation, ...invalid });
+    assert.equal(jobs()[0].source_selected_at, 0);
+    assert.equal(jobs()[0].source_version, 0);
+  }
+  assert.equal(relay.observeRelaySourceCaption(observation), true);
+  assert.equal(jobs()[0].source_selected_at, input.sourceSelectedAt);
+  assert.equal(jobs()[0].source_version, 1);
+  assert.equal(jobs()[0].status, 'sent');
+  assert.equal(sends().length, 1);
+});
+
+test('live observations cannot revive unverified pending media or uncertain requests', async t => {
+  await configureAccount(t);
+  const pending = accountPhoto();
+  const uncertain = accountPhoto({ sourceMessageId: 2002, sourceMediaId: 'second-photo', bytes: Buffer.from('second-photo') });
+  await relay.enqueuePersonalRelayMedia(pending);
+  await relay.enqueuePersonalRelayMedia(uncertain);
+  const db = getSqlite();
+  db.exec("UPDATE telegram_relay_outbox SET source_selected_at=0");
+  db.prepare("UPDATE telegram_relay_outbox SET status='unknown' WHERE source_message_id=?").run(uncertain.sourceMessageId);
+  for (const input of [pending, uncertain]) {
+    relay.observeRelaySourceCaption({ ...input, origin: 'account', caption: 'Updated' });
+  }
+  await deliver(now);
+  assert.deepEqual(jobs().map(job => [job.status, job.source_selected_at]), [['cancelled', 0], ['unknown', 0]]);
+  assert.equal(sends().length, 0);
+  assert.equal(edits().length, 0);
 });

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, CalendarClock, Check, ChevronDown, ChevronRight, CircleHelp, ExternalLink, Eye, FileText, ImageIcon, KeyRound, LayoutGrid, LoaderCircle, Megaphone, MessageCircle, Plus, Search, Send, Settings2, ShieldCheck, Sparkles, Trash2, Upload, UserRound, Users, Video, X, Pencil, Globe, LockKeyhole, LogOut, Orbit, Sun, Gamepad2, Moon, Triangle } from "lucide-react";
+import { ArrowUpRight, CalendarClock, Check, ChevronDown, ChevronRight, CircleHelp, ExternalLink, Eye, FileText, ImageIcon, KeyRound, LayoutGrid, LoaderCircle, Megaphone, MessageCircle, Plus, Search, Send, Settings2, ShieldCheck, Sparkles, Trash2, Upload, UserRound, Video, X, Pencil, Globe, LockKeyhole, LogOut, Orbit, Sun, Gamepad2, Moon, Triangle } from "lucide-react";
 import { DEFAULT_PROMOTION_DAYS, effectiveBrandCategory, isBrandPublished, isSafeSocialUrl, isValidPromotionStart, type Brand, type SiteSettings } from "../lib/directory";
 import { isSafeImageUrl, isUploadedImageUrl } from "../lib/image-url";
 import { brandScheduleInput, malaysiaDateTimeInput } from "../lib/brand-schedule-input";
@@ -22,8 +22,7 @@ const sections = {
   settings: { title: "网站设置", description: "让首页文字、站名和公告，都保持你的风格。" },
   notices: { title: "弹窗公告", description: "上传公告图片，设置点击链接和展示顺序。" },
   telegram: { title: "品牌通知", description: "管理品牌 Update、New 自动通知与发送记录。" },
-  telegramSources: { title: "个人账号来源频道", description: "连接个人账号，选择需要读取的 Telegram 来源频道。" },
-  telegramRelay: { title: "图片自动转发", description: "管理图片、视频和 GIF 转发，查看文案核对与发送状态。" },
+  telegramRelay: { title: "图片自动转发", description: "选择个人账号的来源频道，设置转发目标，查看图片、视频和 GIF 的发送状态。" },
   scheduledMessages: { title: "文案定时", description: "安排每日文案，查看下次发送时间、队列和记录。" },
   gameTips: { title: "Game Tips", description: "按平台管理图库、文案预设和 Telegram 自动发送。" },
   hotVideos: { title: "Hot 视频定时", description: "管理 Hot 视频来源、定时发送与视频队列。" },
@@ -38,13 +37,12 @@ const sections = {
 };
 type Section = keyof typeof sections;
 const telegramViews: Partial<Record<Section, TelegramSettingsView>> = {
-  telegram: "notifications", telegramSources: "sources", telegramRelay: "relay", telegramChatbot: "chatbot",
+  telegram: "notifications", telegramRelay: "relay", telegramChatbot: "chatbot",
   telegramKeywords: "keywords", telegramPrivate: "private", telegramUpdates: "updates",
   telegramFollowup: "followup", telegramJoinGate: "joinGate",
 };
 const telegramNavigation = [
   { section: "telegram", icon: Megaphone },
-  { section: "telegramSources", icon: Users },
   { section: "telegramRelay", icon: ImageIcon },
   { section: "scheduledMessages", icon: CalendarClock },
   { section: "gameTips", icon: Gamepad2 },

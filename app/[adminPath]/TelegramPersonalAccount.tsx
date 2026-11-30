@@ -13,6 +13,7 @@ type AccountStatus = {
   lastPolledAt: number | null;
   syncedAt: number | null;
   refreshPending?: boolean;
+  selectionRevision?: number;
   retryAt?: number | null;
   retrySource?: "telegram" | "connection" | null;
   channels: Channel[];
@@ -43,6 +44,7 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
   const [dirty, setDirty] = useState(false);
   const [clock, setClock] = useState(() => Date.now());
   const dirtyRef = useRef(false);
+  const draftRevision = useRef<number | undefined>(undefined);
   const busyRef = useRef(false);
   const reading = useRef(false);
   const requestedRefresh = useRef<{ syncedAt: number } | null>(null);
@@ -65,6 +67,7 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
     }
     if (value.connected || value.stage !== "disconnected") setApiHash("");
     if (force || !dirtyRef.current) {
+      draftRevision.current = value.selectionRevision;
       setSelected(value.channels.filter(channel => channel.selected && channel.joined).map(channel => channel.id));
       dirtyRef.current = false;
       setDirty(false);
@@ -136,7 +139,12 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
       // Refresh immediately so a failed connection shows its actual retry timer.
       try {
         const value = await requestRef.current<AccountStatus>(endpoint);
-        if (alive.current && version === requestVersion.current) accept(value);
+        if (alive.current && version === requestVersion.current) {
+          const staleSelection = body.action === "select" && error instanceof Error && "status" in error && error.status === 409
+            && value.selectionRevision !== body.expectedSelectionRevision;
+          accept(value, staleSelection);
+          if (staleSelection) setNotice({ message: "来源频道已在其他操作中更改。已载入最新选择，请重新勾选并保存。", error: true });
+        }
       } catch { /* Keep the original action failure visible. */ }
     }
     finally {
@@ -188,15 +196,17 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
   const leftChannels = (status?.channels ?? []).filter(channel => !channel.joined);
   const selectedCount = selectedChannels.length;
   const savedCount = joinedChannels.filter(channel => channel.selected).length;
+  const hasSourceAdditions = selectedChannels.some(channel => !channel.selected);
   const stage = status?.stage ?? "disconnected";
   const retrySeconds = Math.max(0, Math.ceil(((status?.retryAt ?? 0) - clock) / 1_000));
   const waiting = retrySeconds > 0;
+  const selectionWaitsForTelegram = hasSourceAdditions && (waiting || refreshing);
 
   return <section className="cms-settings-panel cms-telegram-account" aria-labelledby="telegram-personal-account-title"
     onKeyDown={event => { if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault(); }}>
     <div>
-      <h2 id="telegram-personal-account-title">个人账号来源频道</h2>
-      <p>连接你的 Telegram 个人账号，勾选已加入的频道。系统读取勾选频道的新图片、视频或 GIF 及其文案，再由 @FreeBonus365Bot 发送。</p>
+      <h2 id="telegram-personal-account-title" tabIndex={-1}>个人账号来源频道</h2>
+      <p>勾选并保存允许转发的频道。个人账号自己发出的照片、视频和 GIF 会跳过。</p>
       <span className={`cms-telegram-status${status?.connected ? " cms-telegram-enabled" : ""}`}>
         {status?.connected ? "个人账号已连接" : stage === "code" ? "等待验证码" : stage === "password" ? "等待两步验证" : "尚未连接"}
       </span>
@@ -252,7 +262,7 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
               <button type="button" className="cms-secondary" onClick={() => void act({ action: "disconnect" }, "个人账号已断开，已停止读取来源频道。", true)}>断开个人账号</button>
             </div>
             {refreshing && <small className="cms-telegram-source-refresh" role="status">列表正在后台同步，可以继续搜索及勾选频道。</small>}
-            <small>你的账号加入新频道后会自动更新列表；只有勾选并保存的频道才会转发。首次勾选从保存后的新消息开始，不补发历史内容。</small>
+            <small>新加入的频道会列在「未勾选频道」。勾选并保存后，系统才会开始读取该频道的新消息。</small>
             <section className="cms-telegram-source-section cms-telegram-source-selected" aria-labelledby="telegram-selected-sources-title">
               <div className="cms-telegram-source-heading">
                 <h3 id="telegram-selected-sources-title"><Check size={16} />已勾选频道 <span className="cms-telegram-source-count">{selectedCount}</span></h3>
@@ -270,8 +280,8 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
               </div>
             </section>
             <div className="cms-telegram-account-actions cms-telegram-source-save">
-              <button type="button" className="cms-primary" disabled={waiting || refreshing || !dirty} onClick={() => void act({ action: "select", channelIds: selected.filter(id => status.channels.some(channel => channel.id === id && channel.joined)) }, "来源频道选择已保存。", true)}><Check size={15} />保存来源频道</button>
-              <small role="status">当前勾选 {selectedCount} 个频道{dirty ? refreshing ? " · 列表同步后可保存" : " · 尚未保存" : " · 已保存"}</small>
+              <button type="button" className="cms-primary" disabled={selectionWaitsForTelegram || !dirty} onClick={() => void act({ action: "select", channelIds: selectedChannels.map(channel => channel.id), expectedSelectionRevision: draftRevision.current }, "来源频道选择已保存。", true)}><Check size={15} />保存来源频道</button>
+              <small role="status">当前勾选 {selectedCount} 个频道{dirty ? selectionWaitsForTelegram ? " · 等待 Telegram 后可保存新增来源" : " · 尚未保存" : " · 已保存"}</small>
             </div>
             <section className="cms-telegram-source-section" aria-labelledby="telegram-available-sources-title">
               <div className="cms-telegram-source-heading">
@@ -305,10 +315,10 @@ export default function TelegramPersonalAccount({ request, signInPath }: Props) 
               <summary>已离开的频道 · {leftChannels.length} 个（停止读取）</summary>
               <ul>{leftChannels.map(channel => <li key={channel.id}><strong>{channel.title || "未命名频道"}</strong><small>{channel.username ? `@${channel.username.replace(/^@/, "")}` : "私密频道"} · 已离开，停止读取</small></li>)}</ul>
             </details>}
-            <small>发送目标使用「图片自动转发」中的群组或频道；请启用转发并保存目标设置。发到频道时，@FreeBonus365Bot 需要目标频道的管理员发布权限。</small>
+            <small>已保存的来源共用上方设置的转发目标。</small>
           </>}
           {waiting && <small className="cms-telegram-account-retry">
-            {status.retrySource === "telegram" ? "Telegram 要求暂缓请求" : "上次连接失败，系统正在等待重试"}，{retrySeconds} 秒后可以再次操作。等待期间可以修改资料。
+            {status.retrySource === "telegram" ? "Telegram 要求暂缓请求" : "上次连接失败，系统正在等待重试"}，{retrySeconds} 秒后可再次请求 Telegram。仍可取消勾选并保存来源。
           </small>}
           <small>最近读取（马来西亚时间）：{status.lastPolledAt ? myt.format(status.lastPolledAt) : "尚未读取"}；列表同步：{status.syncedAt ? myt.format(status.syncedAt) : "尚未同步"}</small>
           {status.lastError && <p className="cms-telegram-last-error" role="alert">个人账号异常 · {status.lastError}</p>}

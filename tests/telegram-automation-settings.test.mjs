@@ -591,7 +591,7 @@ test('disabling or replacing the ChatBot cancels queued notification work and re
 const relayOnlyConfig = { enabled: false, chatId: '', token: promotionToken,
   relay: { enabled: true, chatId: 'https://t.me/fixture_group' } };
 
-test('photo relay uses the promotion bot independently and validates its incoming receiver and target', async () => {
+test('photo relay validates the sending bot and its target without taking over its incoming messages', async () => {
   const empty = await get();
   assert.equal(empty.relay.enabled, false);
   assert.equal(empty.relay.chatId, '@join365freebonusgroup');
@@ -600,6 +600,7 @@ test('photo relay uses the promotion bot independently and validates its incomin
   await put({ enabled: false, chatId: '', relay: { enabled: true, chatId: '@fixture_group' } }, 400);
   assert.equal(telegram.calls.length, 0, 'missing promotion credentials must fail before network validation');
 
+  telegram.webhookUrl = 'https://example.invalid/other-receiver';
   const saved = await put(relayOnlyConfig);
   assert.equal(saved.enabled, false, 'relay must not enable website announcement posting');
   assert.equal(saved.chatId, '');
@@ -609,15 +610,11 @@ test('photo relay uses the promotion bot independently and validates its incomin
   assert.equal(saved.relay.captionWatchIntervalSeconds, 30);
   assert.equal(saved.chatBot.hasToken, false);
   assert.ok(telegram.calls.every(call => call.token === promotionToken));
-  assert.ok(telegram.calls.some(call => call.method === 'getWebhookInfo'));
+  assert.equal(telegram.calls.some(call => ['getWebhookInfo', 'deleteWebhook', 'getUpdates'].includes(call.method)), false);
   assert.ok(telegram.calls.some(call => call.method === 'getChat' && call.parameters.chat_id === '@fixture_group'));
   assert.ok(settingsRow().relay_started_at > 0);
   assert.ok(settingsRow().relay_revision);
   const before = settingsRow();
-  telegram.webhookUrl = 'https://example.invalid/other-receiver';
-  await put({ enabled: false, chatId: '', relay: { enabled: true, chatId: '@other_group' } }, 400);
-  assert.deepEqual(settingsRow(), before, 'a foreign webhook must not be removed or replaced');
-  telegram.webhookUrl = '';
   telegram.groupAdmin = false;
   await put({ enabled: false, chatId: '', relay: { enabled: true, chatId: '@other_group' } }, 400);
   assert.deepEqual(settingsRow(), before, 'missing posting rights must leave saved relay settings intact');
@@ -678,14 +675,14 @@ test('caption observation preferences save independently without resetting relay
   }
 });
 
-test('schema35 adds observation defaults while retaining existing private settings, media records and cursor state', async () => {
+test('schema35 adds observation defaults, preserves settings and retires only the old pending bot job', async () => {
   await put(relayOnlyConfig);
   relayJob(); relayJob({ messageId: 902, status: 'unknown' }); relayJob({ messageId: 903, status: 'sent' });
   const beforeSettings = settingsRow();
   delete beforeSettings.relay_caption_watch_enabled; delete beforeSettings.relay_caption_watch_interval_seconds;
   const watcherColumns = ['caption_watch_checked_at','caption_watch_next_at','caption_watch_outcome','caption_watch_last_error','caption_watch_edit_attempted_at','caption_watch_source_version','caption_watch_media_id'];
   const beforeJobs = database.prepare('SELECT * FROM telegram_relay_outbox ORDER BY id').all().map(row => {
-    const saved = { ...row }; for (const name of watcherColumns) delete saved[name]; return saved;
+    const saved = { ...row, status: row.status === 'pending' ? 'cancelled' : row.status }; for (const name of watcherColumns) delete saved[name]; return saved;
   });
   database.prepare("UPDATE telegram_relay_state SET revision=?,next_offset=93,next_send_at=54321 WHERE id='primary'").run(settingsRow().relay_revision);
   const beforeRuntime = { ...database.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get() };
@@ -693,7 +690,7 @@ test('schema35 adds observation defaults while retaining existing private settin
   database.exec('ALTER TABLE telegram_promotion_settings DROP COLUMN relay_caption_watch_enabled; ALTER TABLE telegram_promotion_settings DROP COLUMN relay_caption_watch_interval_seconds; PRAGMA user_version=34');
   const filename = path.join(process.env.DATA_DIR, 'directory.sqlite');
   database.close(); globalThis.__directorySqlite.delete(filename); database = getSqlite();
-  assert.equal(database.prepare('PRAGMA user_version').get().user_version, 38);
+  assert.equal(database.prepare('PRAGMA user_version').get().user_version, 40);
   const migratedSettings = settingsRow();
   assert.equal(migratedSettings.relay_caption_watch_enabled, 1); assert.equal(migratedSettings.relay_caption_watch_interval_seconds, 30);
   delete migratedSettings.relay_caption_watch_enabled; delete migratedSettings.relay_caption_watch_interval_seconds;
@@ -709,7 +706,7 @@ test('schema35 adds observation defaults while retaining existing private settin
   assert.deepEqual(migratedJobs, beforeJobs);
 });
 
-test('schema37 upgrades a schema36 database without changing relay records, source edits, settings or serial progress', async () => {
+test('schema37 adds watch windows, preserving serial progress while retiring legacy bot work', async () => {
   await put(relayOnlyConfig);
   relayJob(); relayJob({ messageId: 902, status: 'unknown' }); relayJob({ messageId: 903, status: 'sent' });
   const revision = settingsRow().relay_revision;
@@ -720,11 +717,13 @@ test('schema37 upgrades a schema36 database without changing relay records, sour
     SELECT 'primary',?,-1001234567891,4,id,12000,18000,'busy' FROM telegram_relay_outbox WHERE source_message_id=903`).run(revision);
   const tables = ['telegram_promotion_settings', 'telegram_relay_state', 'telegram_relay_outbox', 'telegram_relay_source_edits', 'telegram_relay_caption_watch_cycle'];
   const before = Object.fromEntries(tables.map(table => [table, database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map(row => ({ ...row }))]));
+  before.telegram_relay_outbox.find(job => job.source_message_id === 901).status = 'cancelled';
+  Object.assign(before.telegram_relay_source_edits[0], { status: 'superseded', outcome: 'source_inactive' });
   database.exec('DROP TABLE telegram_relay_caption_watch_windows; PRAGMA user_version=36');
   const filename = path.join(process.env.DATA_DIR, 'directory.sqlite');
   database.close(); globalThis.__directorySqlite.delete(filename); telegram.calls.length = 0;
   database = getSqlite();
-  assert.equal(database.prepare('PRAGMA user_version').get().user_version, 38);
+  assert.equal(database.prepare('PRAGMA user_version').get().user_version, 40);
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM telegram_relay_caption_watch_windows').get().count, 0);
   assert.ok(database.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='telegram_relay_caption_watch_windows_due'").get());
   for (const table of tables) assert.deepEqual(database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map(row => ({ ...row })), before[table], table);

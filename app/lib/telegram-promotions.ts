@@ -214,16 +214,6 @@ async function verifyChatBotUpdates(token: string) {
   }
 }
 
-async function verifyRelayReceiver(token: string) {
-  const webhook = await telegramRequest(token, "getWebhookInfo");
-  if (!webhook?.ok || typeof webhook.result.url !== "string") {
-    throw new TelegramSettingsError("暂时无法检查通知机器人的接收方式，请稍后重试。", 503);
-  }
-  if (webhook.result.url) {
-    throw new TelegramSettingsError("@FreeBonus365Bot 已连接到其他 Webhook，请先解除该连接再启用图片转发。");
-  }
-}
-
 async function verifyChat(token: string, chatId: string, username: string, allowChannelWelcome = false): Promise<string> {
   const isChatBot = username === CHAT_BOT;
   const target = validChatId(chatId) ? Number(chatId) : chatId;
@@ -400,7 +390,7 @@ export async function saveTelegramPromotionSettings(input: SettingsInput) {
       ? verifyChat(token, chatId, PROMOTION_BOT) : tokenChanged ? verifyBot(token, PROMOTION_BOT) : null,
     chatVerification,
     relayEnabled && (!previous.relay_enabled || relayChatId !== previous.relay_chat_id || tokenChanged)
-      ? Promise.all([verifyRelayReceiver(token), verifyChat(token, relayChatId, PROMOTION_BOT)]) : null,
+      ? verifyChat(token, relayChatId, PROMOTION_BOT) : null,
   ]);
   if (typeof verifiedChat === "string") chatId = verifiedChat;
   if (typeof verifiedChatBotGroup === "string") welcomeChatId = verifiedChatBotGroup;

@@ -26,7 +26,7 @@ function database(){
     relay_caption_watch_enabled INTEGER,relay_caption_watch_interval_seconds INTEGER);
     INSERT INTO telegram_promotion_settings VALUES('primary',1,'current',1,30);
     CREATE TABLE telegram_relay_outbox(id INTEGER PRIMARY KEY,revision TEXT,status TEXT,message_id INTEGER,
-      origin TEXT,account_generation TEXT,source_chat_id INTEGER,source_message_id INTEGER,queued_at INTEGER,source_version INTEGER DEFAULT 0,
+      origin TEXT,account_generation TEXT,source_selected_at INTEGER DEFAULT 1,source_chat_id INTEGER,source_message_id INTEGER,queued_at INTEGER,source_version INTEGER DEFAULT 0,
       source_content_hash TEXT DEFAULT '',
       caption_watch_checked_at INTEGER DEFAULT 0,caption_watch_next_at INTEGER DEFAULT 0,
       caption_watch_outcome TEXT DEFAULT '',caption_watch_source_version INTEGER DEFAULT 0,
@@ -117,12 +117,13 @@ test('removed or protected source watches are excluded even if delivery history 
   } finally{db.close();}
 });
 
-test('bot-origin target checks also wait for the personal account used for Telegram readback',()=>{
+test('bot-origin, unverified and superseded source selections cannot enter the active watch',()=>{
   const db=database();
   try{
-    add(db,1,'consistent',{origin:'bot'}); db.exec("UPDATE telegram_personal_account SET stage='disconnected'");
+    add(db,1,'consistent',{origin:'bot'}); add(db,2); add(db,3); add(db,4);
+    db.exec('UPDATE telegram_relay_outbox SET source_selected_at=0 WHERE id=2; UPDATE telegram_relay_outbox SET source_selected_at=7 WHERE id=3');
     const result=relayCaptionWatchStatus(db,now);
-    assert.equal(result.watched,1); assert.equal(result.waiting,1); assert.equal(result.nextCheckAt,null);
+    assert.equal(result.watched,1); assert.equal(result.pending,1); assert.equal(result.consistent,0);
   } finally{db.close();}
 });
 
@@ -154,7 +155,7 @@ test('independent window status excludes expired history and stops advertising c
       INSERT INTO telegram_relay_state VALUES('primary','current',-10099);`);
     cycle.ensureCaptionWatchCycleSchema(db);
     add(db,1,'consistent'); add(db,2,'waiting'); add(db,3,'consistent');
-    db.prepare('UPDATE telegram_relay_outbox SET queued_at=? WHERE id=3').run(now-30*60000);
+    db.prepare('UPDATE telegram_relay_outbox SET queued_at=? WHERE id=3').run(now-70*60000);
     cycle.captionWatchFocus(db,now);
     const before=db.prepare('SELECT * FROM telegram_relay_caption_watch_windows').all();
     const value=relayCaptionWatchStatus(db,now);
@@ -164,7 +165,7 @@ test('independent window status excludes expired history and stops advertising c
     assert.ok(value.nextCheckAt>=now);
     assert.equal(JSON.stringify(value).includes('PRIVATE_'),false);
     assert.deepEqual(db.prepare('SELECT * FROM telegram_relay_caption_watch_windows').all(),before,'status read must not renew or mutate windows');
-    const ended=relayCaptionWatchStatus(db,now+20*60000);
+    const ended=relayCaptionWatchStatus(db,now+60*60000);
     assert.equal(ended.cycle.active,0); assert.equal(ended.watched,0);
     assert.equal(ended.nextCheckAt,null);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM telegram_relay_outbox').get().n,3,'delivery history remains');

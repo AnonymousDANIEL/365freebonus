@@ -111,7 +111,7 @@ test.after(() => { if(oldData===undefined) delete process.env.DATA_DIR; else pro
 test('empty scheduler starts healthy and verifies all three destinations without sending', async () => {
  assert.deepEqual(status().plans, []); assert.equal(status().scheduler.workerHealthy, false);
  await tick(); assert.equal(status().scheduler.workerHealthy, true); assert.equal(sends().length, 0); assert.equal(status().targets.filter(t=>t.ready).length,3);
- assert.equal(db().prepare('PRAGMA user_version').get().user_version, 39);
+ assert.equal(db().prepare('PRAGMA user_version').get().user_version, 40);
 });
 
 test('Game Tips sends one generated photo with the selected caption and buttons to all chosen channels and rotates across daily slots', async () => {

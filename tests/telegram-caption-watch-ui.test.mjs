@@ -67,7 +67,7 @@ test('overlapping observation saves its switch without changing source capture f
   try {
     await h.ready();
     assert.equal(h.field('观察并同步来源文案').props.checked, true);
-    assert.match(h.text(), /每条独立检查 20 分钟 · 每 1 分钟核对一次/);
+    assert.match(h.text(), /每条独立检查 60 分钟 · 每 1 分钟核对一次/);
     assert.match(h.text(), /A 仍在检查时出现 B，B 会立即加入/);
     assert.doesNotMatch(h.text(), /当前条确认一致后才检查下一条|60 分钟循环|本轮已通过/);
     h.field('观察并同步来源文案').props.onChange({ target: { checked: false } }); h.render();
@@ -88,7 +88,7 @@ test('periodic status refresh preserves unsaved copy and preferences while showi
     h.field('品牌通知文案', 'textarea').props.onChange({ target: { value: copy } }); h.render();
     h.field('观察并同步来源文案').props.onChange({ target: { checked: false } }); h.render();
     const status = snapshot(); status.relay.captionWatch = { ...status.relay.captionWatch, pending: 0, consistent: 1, lastCheckedAt: at,
-      cycle:{enabled:true,mode:'overlapping',windowMinutes:20,checkIntervalSeconds:60,active:2,completed:1,verifiedChecks:7,expiredUnverified:1,superseded:0,
+      cycle:{enabled:true,mode:'overlapping',windowMinutes:60,checkIntervalSeconds:60,active:2,completed:1,verifiedChecks:7,expiredUnverified:1,superseded:0,
         nextExpiryAt:at+600000,cycleNumber:2,position:2,total:4,currentStartedAt:at,cycleStartedAt:at-30000,nextCycleAt:at+60000,nextAttemptAt:at,currentState:'waiting',lastReason:'waiting'} };
     h.setSnapshot(status); await h.poll();
     assert.equal(h.field('品牌通知文案', 'textarea').props.value, copy);
@@ -120,7 +120,7 @@ test('a poll started before saving cannot overwrite the confirmed saved observat
   } finally { h.close(); }
 });
 
-test('Telegram submenu views isolate settings and standalone source, keyword and gate tools', async () => {
+test('both relay entry points combine source selection with relay settings and keep other Telegram tools separate', async () => {
   const h = harness(snapshot(), 'notifications');
   const panelIds = {
     notifications: ['telegram-promotion-title'], relay: ['telegram-relay-title'], chatbot: ['telegram-welcome-title'],
@@ -134,11 +134,14 @@ test('Telegram submenu views isolate settings and standalone source, keyword and
     for (const [view, expected] of Object.entries(panelIds)) {
       h.setView(view);
       assert.deepEqual(h.nodes().filter(n => n.type === 'section' && featurePanels.has(n.props['aria-labelledby'])).map(n => n.props['aria-labelledby']), expected, view);
-      assert.ok(!h.nodes().some(n => n.type === './TelegramPersonalAccount' || n.type === './TelegramJoinGate'));
+      assert.equal(h.nodes().filter(n => n.type === './TelegramPersonalAccount').length, view === 'relay' ? 1 : 0);
+      assert.ok(!h.nodes().some(n => n.type === './TelegramJoinGate'));
     }
     h.setView('sources');
-    assert.ok(h.nodes().some(n => n.type === './TelegramPersonalAccount'));
-    assert.equal(h.form(), undefined);
+    assert.equal(h.nodes().filter(n => n.type === './TelegramPersonalAccount').length, 1);
+    assert.ok(h.field('转发目标群组或频道'));
+    assert.ok(!h.nodes(h.form()).some(n => n.type === './TelegramPersonalAccount'), 'source actions are outside the relay submit form');
+    assert.ok(h.nodes().some(n => n.type === 'a' && n.props.href === '#telegram-personal-account-title'));
     h.setView('joinGate');
     assert.ok(h.nodes().some(n => n.type === './TelegramJoinGate'));
     assert.equal(h.form(), undefined);

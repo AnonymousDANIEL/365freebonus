@@ -10,7 +10,6 @@ const code=ts.transpileModule(readFileSync(new URL('../app/[adminPath]/AdminClie
 const flush=async()=>{for(let index=0;index<24;index++)await Promise.resolve();};
 const features=[
   ['品牌通知','telegram','TelegramGroupSettings','notifications'],
-  ['个人账号来源频道','telegramSources','TelegramGroupSettings','sources'],
   ['图片自动转发','telegramRelay','TelegramGroupSettings','relay'],
   ['文案定时','scheduledMessages','TelegramScheduledMessages'],
   ['Game Tips','gameTips','TelegramScheduledMessages'],
