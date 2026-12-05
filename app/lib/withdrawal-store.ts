@@ -11,15 +11,16 @@ const initialized = new WeakSet<DatabaseSync>();
 const visible = "b.published=1 AND (b.publish_at IS NULL OR b.publish_at<=?)";
 const currentSource = "b.id=s.brand_id AND b.link=s.source_url";
 export type WithdrawalClaim = { brandId: string; url: string; lease: string };
-export type WithdrawalOutcome = WithdrawalRecord[] | "unsupported" | "failed";
+export type WithdrawalOutcome = WithdrawalRecord[] | "unsupported" | "region-restricted" | "failed";
 
-function ensureSchema(db: DatabaseSync) {
+function ensureSchema(db: DatabaseSync, now: number) {
   if (initialized.has(db)) return;
   db.exec(`CREATE TABLE IF NOT EXISTS withdrawal_sources (
       brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
       source_url TEXT NOT NULL,
       next_check_at INTEGER NOT NULL DEFAULT 0,
       verified_at INTEGER NOT NULL DEFAULT 0,
+      region_restricted_at INTEGER NOT NULL DEFAULT 0,
       failures INTEGER NOT NULL DEFAULT 0,
       lease TEXT NOT NULL DEFAULT '',
       lease_until INTEGER NOT NULL DEFAULT 0
@@ -34,6 +35,13 @@ function ensureSchema(db: DatabaseSync) {
     CREATE TRIGGER IF NOT EXISTS withdrawal_reset_brand_source AFTER UPDATE OF link,published,publish_at ON brands
       WHEN OLD.link<>NEW.link OR OLD.published<>NEW.published OR OLD.publish_at IS NOT NEW.publish_at
       BEGIN DELETE FROM withdrawal_sources WHERE brand_id=OLD.id; END;`);
+  // Older workers treated an explicit regional block as unsupported. Check unverified sources once on upgrade.
+  transaction(db, () => {
+    const columns = db.prepare("PRAGMA table_info(withdrawal_sources)").all();
+    if (columns.some(column => column.name === "region_restricted_at")) return;
+    db.exec("ALTER TABLE withdrawal_sources ADD COLUMN region_restricted_at INTEGER NOT NULL DEFAULT 0");
+    db.prepare("UPDATE withdrawal_sources SET next_check_at=0 WHERE verified_at=0 AND lease_until<=?").run(now);
+  });
   initialized.add(db);
 }
 
@@ -51,7 +59,7 @@ function transaction<T>(db: DatabaseSync, work: () => T) {
 
 /** A lease binds the public brand, exact configured link and this particular attempt. */
 export function claimWithdrawalSources(limit: number, now = Date.now(), db = getSqlite()): WithdrawalClaim[] {
-  ensureSchema(db);
+  ensureSchema(db, now);
   return transaction(db, () => {
     const rows = db.prepare(`SELECT b.id,b.link FROM brands b
       LEFT JOIN withdrawal_sources s ON ${currentSource}
@@ -91,7 +99,7 @@ function validatedRows(claim: WithdrawalClaim, records: WithdrawalRecord[], now:
 }
 
 export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: WithdrawalOutcome, now = Date.now(), db = getSqlite()) {
-  ensureSchema(db);
+  ensureSchema(db, now);
   return transaction(db, () => {
     const source = db.prepare(`SELECT s.failures FROM withdrawal_sources s JOIN brands b ON ${currentSource}
       WHERE s.brand_id=? AND s.source_url=? AND s.lease=? AND s.lease_until>? AND ${visible}`)
@@ -110,17 +118,17 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
         if (position >= MAX_SOURCE_ROWS) break;
         insert.run(id, claim.brandId, record.amount, record.currency, record.occurredAt, firstSeen.get(id) ?? now, position++);
       }
-      db.prepare("UPDATE withdrawal_sources SET verified_at=?,next_check_at=?,failures=0,lease='',lease_until=0 WHERE brand_id=?")
+      db.prepare("UPDATE withdrawal_sources SET verified_at=?,next_check_at=?,region_restricted_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
         .run(now, now + MINUTE, claim.brandId);
-    } else if (outcome === "unsupported") {
-      // A removed/disabled widget revokes the previous public snapshot immediately.
+    } else if (outcome === "unsupported" || outcome === "region-restricted") {
+      // A hidden or restricted widget revokes the previous public snapshot immediately.
       db.prepare("DELETE FROM withdrawal_records WHERE brand_id=?").run(claim.brandId);
-      db.prepare("UPDATE withdrawal_sources SET next_check_at=?,verified_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
-        .run(now + 30 * MINUTE, claim.brandId);
+      db.prepare("UPDATE withdrawal_sources SET next_check_at=?,region_restricted_at=?,verified_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
+        .run(now + 30 * MINUTE, outcome === "region-restricted" ? now : 0, claim.brandId);
     } else {
       const failures = Math.min(10, source.failures + 1);
       const retryMinutes = Math.min(15, 2 ** (failures - 1));
-      db.prepare("UPDATE withdrawal_sources SET next_check_at=?,failures=?,lease='',lease_until=0 WHERE brand_id=?")
+      db.prepare("UPDATE withdrawal_sources SET next_check_at=?,failures=?,region_restricted_at=0,lease='',lease_until=0 WHERE brand_id=?")
         .run(now + retryMinutes * MINUTE, failures, claim.brandId);
     }
     return true;
@@ -129,12 +137,13 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
 
 /** Reads local snapshots only. Each result is joined to its currently published brand and link. */
 export function getPublicWithdrawalFeed(now = Date.now(), db = getSqlite()): PublicWithdrawalFeed {
-  ensureSchema(db);
+  ensureSchema(db, now);
   const cutoff = now - RETENTION, late = now - 3 * MINUTE;
   const sources = db.prepare(`SELECT MAX(s.verified_at) AS checkedAt,
-      MAX(s.failures>0 OR (s.verified_at>0 AND s.verified_at<?)) AS delayed
+      MAX(s.failures>0 OR (s.verified_at>0 AND s.verified_at<?)) AS delayed,
+      COUNT(*) FILTER (WHERE s.region_restricted_at>0) AS restrictedSources, MAX(s.region_restricted_at) AS lastAttemptAt
     FROM withdrawal_sources s JOIN brands b ON ${currentSource} WHERE ${visible}`)
-    .get(late, now) as { checkedAt: number | null; delayed: number | null };
+    .get(late, now) as { checkedAt: number | null; delayed: number | null; restrictedSources: number; lastAttemptAt: number | null };
   const rows = db.prepare(`WITH ranked AS (
       SELECT r.id,b.name AS brandName,b.slug AS brandSlug,b.image_url AS logoUrl,r.amount,r.currency,
         r.occurred_at AS occurredAt,s.verified_at AS checkedAt,
@@ -149,5 +158,8 @@ export function getPublicWithdrawalFeed(now = Date.now(), db = getSqlite()): Pub
     }[];
   const items = rows.map(row => ({ ...row, logoUrl: isSafeImageUrl(row.logoUrl) ? row.logoUrl : "", stale: row.stale === 1 }));
   const checkedAt = sources.checkedAt || null;
-  return { items, checkedAt, stale: items.some(item => item.stale) || (!items.length && sources.delayed === 1) };
+  return {
+    items, checkedAt, stale: items.some(item => item.stale) || (!items.length && sources.delayed === 1),
+    ...(sources.restrictedSources && sources.lastAttemptAt ? { restrictedSources: sources.restrictedSources, lastAttemptAt: sources.lastAttemptAt } : {}),
+  };
 }

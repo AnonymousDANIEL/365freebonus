@@ -1,4 +1,4 @@
-import { readBrandWithdrawals } from "./withdrawal-source";
+import { readBrandWithdrawals, WithdrawalRegionRestrictedError } from "./withdrawal-source";
 import { claimWithdrawalSources, finishWithdrawalCheck, type WithdrawalClaim } from "./withdrawal-store";
 
 const runtime = globalThis as typeof globalThis & { brandWithdrawalWorkerStarted?: boolean };
@@ -17,8 +17,8 @@ export function startWithdrawalWorker() {
     try {
       const records = await readBrandWithdrawals(claim.url);
       finishWithdrawalCheck(claim, records ?? "unsupported");
-    } catch {
-      try { finishWithdrawalCheck(claim, "failed"); }
+    } catch (error) {
+      try { finishWithdrawalCheck(claim, error instanceof WithdrawalRegionRestrictedError ? "region-restricted" : "failed"); }
       catch { reportStoreError(); }
     } finally {
       active--;

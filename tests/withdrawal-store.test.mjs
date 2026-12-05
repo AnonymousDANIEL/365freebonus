@@ -15,7 +15,8 @@ for (const name of ["withdrawal-store", "withdrawal-worker", "image-url", "sqlit
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
   }).outputText);
 }
-writeFileSync(path.join(fixture, "withdrawal-source.js"), "exports.readBrandWithdrawals = () => {}");
+writeFileSync(path.join(fixture, "withdrawal-source.js"), `exports.readBrandWithdrawals = () => {};
+exports.WithdrawalRegionRestrictedError = class WithdrawalRegionRestrictedError extends Error {};`);
 const require = createRequire(import.meta.url);
 const store = require(path.join(fixture, "withdrawal-store.js"));
 test.after(() => rmSync(fixture, { recursive: true, force: true }));
@@ -71,6 +72,50 @@ test("failures retain last valid amounts and mark them stale; successful empty f
   result = feed(db, due); assert.deepEqual(result, { items: [], checkedAt: due, stale: false });
   finish(db, claim(db, due + minute)[0], "failed", due + minute);
   assert.deepEqual(feed(db, due + minute), { items: [], checkedAt: due, stale: true });
+});
+
+test("explicit regional blocks remove previous withdrawals, expose only their count and latest attempt, and clear on recovery", t => {
+  const db = database(); t.after(() => db.close());
+  for (const id of ["A", "B", "C"]) add(db, id);
+  const [a, b, c] = claim(db, now, 3);
+  finish(db, a, [row("1")]); finish(db, b, "region-restricted", now + 1); finish(db, c, "unsupported", now + 2);
+  const blockTime = now + minute;
+  finish(db, claim(db, blockTime)[0], "region-restricted", blockTime);
+  assert.deepEqual(feed(db, blockTime), { items: [], checkedAt: null, stale: false, restrictedSources: 2, lastAttemptAt: blockTime });
+  db.exec("UPDATE brands SET published=0 WHERE id='B'");
+  assert.equal(feed(db, blockTime).restrictedSources, 1);
+  const later = blockTime + 30 * minute;
+  for (const pending of claim(db, later, 3)) {
+    finish(db, pending, pending.brandId === "A" ? [row("2")] : "unsupported", later);
+  }
+  const restored = feed(db, later);
+  assert.equal(restored.items[0].brandName, "A"); assert.equal(restored.checkedAt, later);
+  assert.equal("restrictedSources" in restored, false); assert.equal("lastAttemptAt" in restored, false);
+});
+
+test("schema upgrade promptly retries unverified sources once, preserving active leases and verified cadence", () => {
+  const filename = path.join(fixture, "upgrade.sqlite"), db = database(filename);
+  const later = now + 30 * minute;
+  try {
+    for (const id of ["A", "B", "C"]) add(db, id);
+    db.exec(`CREATE TABLE withdrawal_sources(
+      brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE, source_url TEXT NOT NULL,
+      next_check_at INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0
+    )`);
+    const insert = db.prepare("INSERT INTO withdrawal_sources(brand_id,source_url,next_check_at,verified_at,lease,lease_until) SELECT id,link,?,?,?,? FROM brands WHERE id=?");
+    insert.run(later, 0, "", 0, "A"); insert.run(later, 0, "existing-lease", now + minute, "B"); insert.run(later, now, "", 0, "C");
+    const pending = claim(db, now, 3); assert.deepEqual(pending.map(r => r.brandId), ["A"]);
+    finish(db, pending[0], "region-restricted", now);
+    const active = db.prepare("SELECT lease,lease_until,next_check_at FROM withdrawal_sources WHERE brand_id='B'").get();
+    assert.deepEqual({ ...active }, { lease: "existing-lease", lease_until: now + minute, next_check_at: later });
+  } finally { db.close(); }
+  const reopened = database(filename);
+  try {
+    assert.deepEqual(claim(reopened, now + minute, 3), []);
+    assert.equal(feed(reopened, now + minute).restrictedSources, 1);
+    assert.equal(feed(reopened, now + minute).lastAttemptAt, now);
+  } finally { reopened.close(); }
 });
 
 test("every published HTTP brand link is passed unchanged to the HTTPS-only reader; other schemes are skipped", t => {
@@ -182,8 +227,9 @@ test("one worker continues serving other brands when a source is slow or fails a
   await settle();
   assert.equal(reads.mock.callCount(), 4);
   assert.deepEqual(feed(db).items.map(r => r.brandName), ["C"]);
-  pending.get(sourceUrl("a")).resolve(null);
+  pending.get(sourceUrl("a")).reject(new source.WithdrawalRegionRestrictedError());
   pending.get(sourceUrl("d")).resolve([]);
   await settle();
+  assert.equal(feed(db).restrictedSources, 1);
   interval(); assert.equal(reads.mock.callCount(), 4);
 });

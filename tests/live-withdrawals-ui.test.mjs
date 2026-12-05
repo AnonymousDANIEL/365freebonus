@@ -57,6 +57,23 @@ test('missing payout time, unsafe artwork, delayed sources and empty status are 
   assert.doesNotMatch(render(empty), /<table|<time/);
 });
 
+test('verified regional limits appear alongside the last check, with or without available withdrawals', () => {
+  const attempted = checkedAt + 10 * 60_000;
+  const blocked = { items: [], checkedAt: null, stale: false, restrictedSources: 1, lastAttemptAt: attempted };
+  const html = render(blocked);
+  assert.match(html, /1 brand restricts access from this site’s region/);
+  assert.match(html, /Last checked · <time dateTime="2026-12-05T08:57:00.000Z"/);
+  assert.doesNotMatch(html, /<table|Withdrawal amount/);
+  const partial = { ...initialFeed, restrictedSources: 2, lastAttemptAt: attempted };
+  assert.match(render(partial), /2 brands restrict access/);
+  assert.match(render(partial), /Last checked · <time dateTime="2026-12-05T08:47:00.000Z"/);
+  assert.match(render(partial, '中文'), /有 2 个品牌限制本站服务器所在地区访问提款记录/);
+  assert.match(render(partial, 'BM'), /2 jenama mengehadkan akses/);
+  assert.match(render(partial), /Fixture Brand/);
+  assert.doesNotMatch(render(initialFeed), /restricts? access/);
+  assert.doesNotMatch(render({ ...initialFeed, restrictedSources: 0 }), /restricts? access/);
+});
+
 test('first render limits rows on a long feed', () => {
   const items = Array.from({ length: 9 }, (_, i) => ({ ...item, id: `row-${i}` }));
   const html = render({ ...initialFeed, items });

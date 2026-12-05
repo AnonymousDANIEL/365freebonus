@@ -6,6 +6,24 @@ const DISCOVERY_MS = 5 * 60_000;
 const MAX_DISCOVERIES = 256;
 type Widget = { merchantId: string; currency: string; origin: string; expiresAt: number };
 
+export class WithdrawalRegionRestrictedError extends Error {}
+
+function regionDenial(body: string): boolean {
+  if (body.length > 32_768) return false;
+  const text = body.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
+    .replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  return /^(?:this (?:site|website|service) is )?(?:not available|unavailable) in your (?:country|region)[.!]?$/i.test(text);
+}
+
+// Log transitions only. Use the public domain and a fixed diagnosis without paths, credentials or upstream bodies.
+const recentStates = new Map<string, string>();
+function reportSource(host: string, state: string) {
+  if (recentStates.get(host) === state) return;
+  if (recentStates.size >= MAX_DISCOVERIES && !recentStates.has(host)) recentStates.delete(recentStates.keys().next().value!);
+  recentStates.set(host, state);
+  console.info("Withdrawal source", host, state);
+}
+
 function brandPage(link: string): URL | null {
   try {
     const url = new URL(link);
@@ -17,7 +35,7 @@ function brandPage(link: string): URL | null {
   } catch { return null; }
 }
 
-export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.now) {
+export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.now, report?: (host: string, state: string) => void) {
   const widgets = new Map<string, Widget>();
   return async function readWithdrawals(link: string): Promise<WithdrawalRecord[] | null> {
     const page = brandPage(link);
@@ -25,11 +43,24 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
     let widget = widgets.get(page.href);
     if (!widget || widget.expiresAt <= now()) {
       widgets.delete(page.href);
-      const home = await read(page.href);
+      const home = await read(page.href).catch(error => {
+        report?.(page.hostname, "source fetch failed");
+        throw error;
+      });
       if (new URL(home.url).origin !== page.origin ||
-        !["text/html", "application/xhtml+xml"].includes(home.contentType)) return null;
+        !["text/html", "application/xhtml+xml"].includes(home.contentType)) {
+        report?.(page.hostname, "unsupported source document");
+        return null;
+      }
+      if (regionDenial(home.text)) {
+        report?.(page.hostname, "provider restricts this region");
+        throw new WithdrawalRegionRestrictedError("Withdrawal source restricts this region");
+      }
       const detected = discoverWalletWithdrawalSource(home.text);
-      if (!detected) return null;
+      if (!detected) {
+        report?.(page.hostname, "public withdrawal widget not found");
+        return null;
+      }
       // Keep only public widget metadata. The full provider page can exceed a megabyte.
       widget = { ...detected, origin: page.origin, expiresAt: now() + DISCOVERY_MS };
       if (widgets.size >= MAX_DISCOVERIES) widgets.delete(widgets.keys().next().value!);
@@ -39,15 +70,18 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
       const url = new URL("/getLiveStat.php", widget.origin).href;
       const response = await read(url, { walletMerchantId: widget.merchantId });
       if (response.url !== url) throw new Error("Unexpected withdrawal widget response");
+      if (regionDenial(response.text)) throw new WithdrawalRegionRestrictedError("Withdrawal source restricts this region");
       const withdrawals = parseWalletWithdrawals(response.text, widget.currency);
       if (withdrawals === null) throw new Error("Withdrawal feed format could not be verified");
+      report?.(page.hostname, withdrawals.length ? "withdrawals available" : "verified empty");
       return withdrawals;
     } catch (error) {
       // Permissions, merchant or widget configuration can change. Rediscover before the next retry.
       widgets.delete(page.href);
+      report?.(page.hostname, error instanceof WithdrawalRegionRestrictedError ? "provider restricts this region" : "withdrawal widget unavailable");
       throw error;
     }
   };
 }
 
-export const readBrandWithdrawals = createWithdrawalReader();
+export const readBrandWithdrawals = createWithdrawalReader(fetchWithdrawalSource, Date.now, reportSource);

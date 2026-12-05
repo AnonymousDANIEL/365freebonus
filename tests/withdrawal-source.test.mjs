@@ -75,3 +75,14 @@ test("only a recognized guest page from the configured origin can cause a widget
   }
   assert.equal(calls.length, 0);
 });
+
+test("distinguishes a provider's explicit regional denial from an empty or unrecognized document", async () => {
+  const denied = '<h1>This Site is not Available in Your Country.</h1><script>/* telemetry */</script>';
+  for (const [fixtures, expectedCalls] of [[[{ text: denied }], 1], [[{ text: html }, { text: denied }], 2]]) {
+    const { read, calls } = scenario(fixtures);
+    await assert.rejects(read(home), /restricts this region/);
+    assert.equal(calls.length, expectedCalls);
+  }
+  const { read } = scenario([{ text: '<script>This Site is not Available in Your Country.</script>' }]);
+  assert.equal(await read(home), null);
+});

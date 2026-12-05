@@ -22,4 +22,6 @@ export type PublicWithdrawalFeed = {
   items: PublicWithdrawalItem[];
   checkedAt: number | null;
   stale: boolean;
+  restrictedSources?: number;
+  lastAttemptAt?: number;
 };
