@@ -10,21 +10,18 @@ const copy = {
   EN: {
     title: 'Live withdrawals', note: 'Each brand reports its own withdrawals in the currency shown. We have not independently confirmed payment.',
     brand: 'Brand', amount: 'Withdrawal amount', reported: 'Reported time', checked: 'Last checked',
-    restricted: (count: number) => `${count} ${count === 1 ? 'brand restricts' : 'brands restrict'} access from this site’s region.`,
     delayed: 'Updates delayed', noTime: 'Time not published', empty: 'No public withdrawal records available yet.',
     unavailable: 'Withdrawal records are temporarily unavailable.', more: 'Show more records', less: 'Show fewer records',
   },
   BM: {
     title: 'Rekod pengeluaran terkini', note: 'Setiap jenama melaporkan pengeluaran dalam mata wang yang tertera. Kami belum mengesahkan pembayaran secara bebas.',
     brand: 'Jenama', amount: 'Jumlah pengeluaran', reported: 'Masa dilaporkan', checked: 'Semakan terakhir',
-    restricted: (count: number) => `${count} jenama mengehadkan akses dari lokasi pelayan laman ini.`,
     delayed: 'Kemas kini tertangguh', noTime: 'Masa tidak dinyatakan', empty: 'Belum ada rekod pengeluaran awam untuk dipaparkan.',
     unavailable: 'Rekod pengeluaran tidak tersedia buat masa ini.', more: 'Papar lebih banyak rekod', less: 'Papar lebih sedikit rekod',
   },
   '中文': {
     title: '实时提款记录', note: '记录由各品牌公布，按原币种显示。本站未独立核实实际到账情况。',
     brand: '品牌', amount: '提款金额', reported: '来源公布时间', checked: '最近检查',
-    restricted: (count: number) => `有 ${count} 个品牌限制本站服务器所在地区访问提款记录。`,
     delayed: '更新延迟', noTime: '未公布时间', empty: '暂无可展示的公开提款记录。',
     unavailable: '暂时无法读取提款记录。', more: '查看更多记录', less: '收起记录',
   },
@@ -113,8 +110,6 @@ export default function LiveWithdrawals({ initialFeed, lang }: { initialFeed: Pu
     return <time dateTime={new Date(at).toISOString()} suppressHydrationWarning>{format.format(at)}</time>;
   }
 
-  const lastCheck = feed.checkedAt ?? feed.lastAttemptAt;
-  const restricted = feed.restrictedSources ?? 0;
   const delayed = loadFailed || feed.stale;
   const items = expanded ? feed.items : feed.items.slice(0, previewSize);
   return <section className="withdrawals section-shell" id="withdrawals" aria-labelledby="withdrawals-title">
@@ -124,11 +119,7 @@ export default function LiveWithdrawals({ initialFeed, lang }: { initialFeed: Pu
           <h2 id="withdrawals-title">{t.title}</h2>
           <p>{t.note}</p>
         </div>
-        <div className="withdrawal-check" role="status">
-          {lastCheck !== undefined && <span>{t.checked} · {time(lastCheck)} MYT</span>}
-          {restricted > 0 && <span>{t.restricted(restricted)}</span>}
-          {delayed && <strong>{t.delayed}</strong>}
-        </div>
+        {delayed && <div className="withdrawal-check" role="status"><strong>{t.delayed}</strong></div>}
       </header>
       {items.length ? <>
         <table className="withdrawal-table" aria-labelledby="withdrawals-title">
