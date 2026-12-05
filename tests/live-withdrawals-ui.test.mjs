@@ -36,8 +36,7 @@ function render(feed, lang = 'EN') { return renderToStaticMarkup(React.createEle
 
 test('server renders attributed amount, source time in MYT, and original animated logo', () => {
   const html = render(initialFeed);
-  assert.match(html, /Each brand reports its own withdrawals/);
-  assert.match(html, /not independently confirmed payment/);
+  assert.match(html, /<h2[^>]*>Live withdrawals<\/h2>/);
   assert.match(html, /Fixture Brand/);
   assert.match(html, /<span>MYR <\/span>138\.40/);
   assert.match(html, /src="\/api\/images\/0123456789abcdef0123456789abcdef\.gif"/);
@@ -58,11 +57,11 @@ test('missing payout time, unsafe artwork, delayed sources and empty status are 
   assert.doesNotMatch(render(empty), /<table|<time/);
 });
 
-test('the public header omits check times and regional limits in all three languages', () => {
+test('the public header omits the explanation, check times and regional limits in all three languages', () => {
   const attempted = checkedAt + 10 * 60_000;
   const blocked = { items: [], checkedAt: null, stale: false, restrictedSources: 33, lastAttemptAt: attempted };
   const partial = { ...initialFeed, restrictedSources: 2, lastAttemptAt: attempted };
-  const detail = /<time\b|Last checked|restricts? access|最近检查|限制本站|Semakan terakhir|mengehadkan akses/i;
+  const detail = /<p\b|<time\b|Last checked|restricts? access|最近检查|限制本站|Semakan terakhir|mengehadkan akses/i;
   for (const lang of ['EN', 'BM', '中文']) {
     for (const feed of [blocked, partial, { ...partial, stale: true }]) {
       const html = render(feed, lang);

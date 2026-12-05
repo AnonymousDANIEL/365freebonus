@@ -8,19 +8,19 @@ import './live-withdrawals.css';
 type Language = 'EN' | 'BM' | '中文';
 const copy = {
   EN: {
-    title: 'Live withdrawals', note: 'Each brand reports its own withdrawals in the currency shown. We have not independently confirmed payment.',
+    title: 'Live withdrawals',
     brand: 'Brand', amount: 'Withdrawal amount', reported: 'Reported time', checked: 'Last checked',
     delayed: 'Updates delayed', noTime: 'Time not published', empty: 'No public withdrawal records available yet.',
     unavailable: 'Withdrawal records are temporarily unavailable.', more: 'Show more records', less: 'Show fewer records',
   },
   BM: {
-    title: 'Rekod pengeluaran terkini', note: 'Setiap jenama melaporkan pengeluaran dalam mata wang yang tertera. Kami belum mengesahkan pembayaran secara bebas.',
+    title: 'Rekod pengeluaran terkini',
     brand: 'Jenama', amount: 'Jumlah pengeluaran', reported: 'Masa dilaporkan', checked: 'Semakan terakhir',
     delayed: 'Kemas kini tertangguh', noTime: 'Masa tidak dinyatakan', empty: 'Belum ada rekod pengeluaran awam untuk dipaparkan.',
     unavailable: 'Rekod pengeluaran tidak tersedia buat masa ini.', more: 'Papar lebih banyak rekod', less: 'Papar lebih sedikit rekod',
   },
   '中文': {
-    title: '实时提款记录', note: '记录由各品牌公布，按原币种显示。本站未独立核实实际到账情况。',
+    title: '实时提款记录',
     brand: '品牌', amount: '提款金额', reported: '来源公布时间', checked: '最近检查',
     delayed: '更新延迟', noTime: '未公布时间', empty: '暂无可展示的公开提款记录。',
     unavailable: '暂时无法读取提款记录。', more: '查看更多记录', less: '收起记录',
@@ -115,10 +115,7 @@ export default function LiveWithdrawals({ initialFeed, lang }: { initialFeed: Pu
   return <section className="withdrawals section-shell" id="withdrawals" aria-labelledby="withdrawals-title">
     <div className="withdrawal-panel">
       <header className="withdrawal-heading">
-        <div>
-          <h2 id="withdrawals-title">{t.title}</h2>
-          <p>{t.note}</p>
-        </div>
+        <h2 id="withdrawals-title">{t.title}</h2>
         {delayed && <div className="withdrawal-check" role="status"><strong>{t.delayed}</strong></div>}
       </header>
       {items.length ? <>

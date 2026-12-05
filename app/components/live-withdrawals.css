@@ -2,7 +2,6 @@
 .public-site .withdrawal-panel { background: #faf7fb; border: 1px solid #d8cde1; border-radius: 1rem; overflow: hidden; color: #44354d; }
 .public-site .withdrawal-heading { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: .75rem 2rem; padding: clamp(1.1rem, 3vw, 2rem); }
 .public-site .withdrawal-heading h2 { margin: 0; color: #45324f; font: 500 clamp(1.7rem, 3vw, 2.3rem)/1.15 Georgia, serif; letter-spacing: -.035em; }
-.public-site .withdrawal-heading p { margin: .6rem 0 0; color: #67586e; font-size: .93rem; line-height: 1.55; }
 .public-site .withdrawal-check { display: grid; gap: .25rem; color: #67586e; font-size: .78rem; line-height: 1.5; }
 .public-site .withdrawal-check strong, .public-site .withdrawal-stale { color: #795619; font-weight: 550; }
 .public-site .withdrawal-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
