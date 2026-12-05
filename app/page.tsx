@@ -8,6 +8,8 @@ import { isSafeImageUrl } from './lib/image-url';
 import { readPublicPopupNotices, type PopupNotice } from './lib/popup-notices';
 import { PUBLIC_SITE_URL } from './lib/public-brand-pages';
 import { readDirectory } from './lib/server-directory';
+import { getPublicWithdrawalFeed } from './lib/withdrawal-store';
+import type { PublicWithdrawalFeed } from './lib/withdrawal-types';
 export const dynamic = 'force-dynamic';
 
 const title = 'Free Bonus Malaysia | 365 Free Bonus';
@@ -57,9 +59,15 @@ export default async function Home() {
   } catch (error) {
     console.error('Popup notices could not be loaded.', error);
   }
+  let withdrawals: PublicWithdrawalFeed;
+  try {
+    withdrawals = getPublicWithdrawalFeed();
+  } catch {
+    withdrawals = { items: [], checkedAt: null, stale: true };
+  }
   return <>
     <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(websiteSchema) }} />
-    <DirectoryClient initialData={data} initialTime={now} />
+    <DirectoryClient initialData={data} initialTime={now} initialWithdrawals={withdrawals} />
     {notices.length > 0 && <NoticeCarousel notices={notices} />}
   </>;
 }

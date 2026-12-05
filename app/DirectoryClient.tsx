@@ -5,6 +5,8 @@ import { ArrowUpRight, ArrowRight, Search, X, Heart, Gamepad2, Sparkles, Orbit, 
 import AnnouncementTicker from './components/AnnouncementTicker';
 import GiftOrbit from './components/GiftOrbit';
 import MalaysiaClock from './components/MalaysiaClock';
+import LiveWithdrawals from './components/LiveWithdrawals';
+import type { PublicWithdrawalFeed } from './lib/withdrawal-types';
 import HeaderSearch from './components/HeaderSearch';
 import RandomBrandPicker from './components/RandomBrandPicker';
 import AcceptedMethods from './components/AcceptedMethods';
@@ -59,7 +61,7 @@ function BrandModalLink({ brand, className, children, label, onOpen }: {
   return <a className={className} href={href} aria-label={label} onClick={openModal}>{children}</a>;
 }
 
-export default function DirectoryClient({initialData,initialTime}:{initialData:DirectoryData;initialTime:number}) {
+export default function DirectoryClient({initialData,initialTime,initialWithdrawals}:{initialData:DirectoryData;initialTime:number;initialWithdrawals:PublicWithdrawalFeed}) {
  const [directory,setDirectory]=useState(initialData);
  const {settings,brands,nextPublishAt}=directory;
  const [lang,setLang]=useState<Lang>('EN'); const t=words[lang]; const intro=directoryIntro[lang];
@@ -200,6 +202,7 @@ export default function DirectoryClient({initialData,initialTime}:{initialData:D
    <SocialContacts settings={settings} lang={lang} />
    <AcceptedMethods lang={lang} />
    <section className="faq-section section-shell"><div><div className="eyebrow muted-eyebrow"><span className="tiny-square"/> {t.faqKicker}</div><h2>{t.faq}</h2><p>{t.intro}</p></div><div className="faq-list">{[[t.faq1,t.answer1],[t.faq2,t.answer2],[t.faq3,t.answer3],[intro.creditQuestion,intro.creditAnswer]].map(([q,a],i)=><article key={i}><button onClick={()=>setFaq(faq===i?null:i)} aria-expanded={faq===i} aria-controls={`faq-${i}`}>{q}<span>{faq===i?'−':'+'}</span></button><p id={`faq-${i}`} hidden={faq!==i}>{a}</p></article>)}</div></section>
+   <LiveWithdrawals lang={lang} initialFeed={initialWithdrawals} />
   </main>
   {(active||info)&&<div className="modal-backdrop" onClick={e=>{if(e.target===e.currentTarget){setActiveId(null);setInfo(false);}}}><section className={`detail-modal ${info?'info-modal':''}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><button ref={closeRef} className="modal-close" aria-label="Close" onClick={()=>{setActiveId(null);setInfo(false);}}><X size={21}/></button>{active?<><BrandArtwork brand={active} large/><div className="detail-content"><span className="detail-kicker">{t.details} <span>/ {effectiveBrandCategory(active, promotionNow)}</span></span><h2 id="modal-title">{active.name}</h2><p className="detail-tagline">{active.tagline}</p>{active.description.trim()&&<><h3>{t.about}</h3><p className="detail-description">{active.description}</p></>}<div className="detail-actions">{detailPath(active)&&<a className="brand-detail-page-link" href={detailPath(active)}>{intro.fullDetails}<ArrowRight size={16}/></a>}{active.link?<a className="primary-button" href={active.link} target="_blank" rel="noopener noreferrer">{t.visit}<ExternalLink size={16}/></a>:<button className="primary-button" onClick={()=>setActiveId(null)}>{t.close}<ArrowRight size={16}/></button>}<button className={`detail-save ${saved.includes(active.id)?'is-saved':''}`} aria-pressed={saved.includes(active.id)} onClick={()=>toggleSaved(active.id)}><Heart size={18} fill={saved.includes(active.id)?'currentColor':'none'}/>{t.saved}{saved.includes(active.id)&&<Check size={15}/>}</button></div></div></>:<div className="detail-content"><HelpCircle size={36}/><h2 id="modal-title">{t.contact}</h2><p className="detail-description">{t.contactText}</p><button className="primary-button" onClick={()=>setInfo(false)}>{t.close}<ArrowRight size={16}/></button></div>}</section></div>}
  </div>;

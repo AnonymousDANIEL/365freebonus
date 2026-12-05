@@ -1,0 +1,189 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import ts from "typescript";
+
+const fixture = mkdtempSync(path.join(tmpdir(), "withdrawal-store-"));
+writeFileSync(path.join(fixture, "package.json"), '{"type":"commonjs"}');
+for (const name of ["withdrawal-store", "withdrawal-worker", "image-url", "sqlite"]) {
+  const file = readFileSync(new URL(`../app/lib/${name}.ts`, import.meta.url), "utf8");
+  writeFileSync(path.join(fixture, name + ".js"), ts.transpileModule(file, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
+  }).outputText);
+}
+writeFileSync(path.join(fixture, "withdrawal-source.js"), "exports.readBrandWithdrawals = () => {}");
+const require = createRequire(import.meta.url);
+const store = require(path.join(fixture, "withdrawal-store.js"));
+test.after(() => rmSync(fixture, { recursive: true, force: true }));
+
+const now = 1_800_000_000_000, minute = 60_000;
+function database(filename = ":memory:") {
+  const db = new DatabaseSync(filename);
+  db.exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS brands (id TEXT PRIMARY KEY,name TEXT,slug TEXT,link TEXT,
+    image_url TEXT,published INTEGER DEFAULT 1,publish_at INTEGER,sort_order INTEGER DEFAULT 0);`);
+  return db;
+}
+function add(db, id, sortOrder = 0) {
+  db.prepare("INSERT INTO brands (id,name,slug,link,image_url,sort_order) VALUES(?,?,?,?,?,?)")
+    .run(id, id, id.toLowerCase(), `https://${id.toLowerCase()}.example/site`, "/api/images/" + "a".repeat(32) + ".gif", sortOrder);
+}
+function row(key, amount = "125.00", occurredAt = null) { return { key, amount, currency: "MYR", occurredAt }; }
+const feed = (db, time = now) => store.getPublicWithdrawalFeed(time, db);
+const claim = (db, time = now, limit = 1) => store.claimWithdrawalSources(limit, time, db);
+const finish = (db, source, outcome, time = now) => store.finishWithdrawalCheck(source, outcome, time, db);
+
+test("only due, publicly visible brands are sampled; snapshots expose current logo and sanitized rows in source order", t => {
+  const db = database(); t.after(() => db.close());
+  for (const id of ["A", "B", "Draft", "Future", "Empty"]) add(db, id);
+  db.exec("UPDATE brands SET published=0 WHERE id='Draft'; UPDATE brands SET link='' WHERE id='Empty'");
+  db.prepare("UPDATE brands SET publish_at=? WHERE id='Future'").run(now + 100 * minute);
+  const [a, b] = claim(db, now, 5);
+  assert.deepEqual([a.brandId, b.brandId], ["A", "B"]); assert.deepEqual(claim(db), []);
+  const privateKey = "private-source-reference";
+  finish(db, b, [row("b1", "20.00"), row("b2", "25.00")]);
+  finish(db, a, [row(privateKey), row(privateKey), row("a2", "12.30")], now + 2);
+  const result = feed(db, now + 2);
+  assert.deepEqual(result.items.map(r => [r.brandName, r.amount]), [["A", "125.00"], ["B", "20.00"], ["A", "12.30"], ["B", "25.00"]]);
+  assert.ok(result.items.every(r => r.occurredAt === null && r.currency === "MYR" && r.logoUrl.endsWith(".gif")));
+  assert.equal(result.checkedAt, now + 2); assert.equal(result.stale, false);
+  assert.equal(JSON.stringify(result).includes(privateKey), false);
+  db.exec("UPDATE brands SET name='New B', image_url='https://cdn.example/new.gif' WHERE id='B'; UPDATE brands SET image_url='javascript:alert(1)' WHERE id='A'");
+  assert.equal(feed(db).items.find(r => r.brandSlug === "b").logoUrl, "https://cdn.example/new.gif");
+  assert.equal(feed(db).items.find(r => r.brandSlug === "a").logoUrl, "");
+});
+
+test("failures retain last valid amounts and mark them stale; successful empty feed clears them", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  finish(db, claim(db)[0], [row("1")]);
+  finish(db, claim(db, now + minute)[0], "failed", now + minute);
+  let result = feed(db, now + minute);
+  assert.equal(result.items.length, 1); assert.equal(result.items[0].checkedAt, now);
+  assert.equal(result.items[0].stale, true); assert.equal(result.stale, true);
+  finish(db, claim(db, now + 2 * minute)[0], "unsupported", now + 2 * minute);
+  assert.deepEqual(feed(db, now + 2 * minute), { items: [], checkedAt: null, stale: false });
+  assert.deepEqual(claim(db, now + 10 * minute), []);
+  const due = now + 32 * minute;
+  finish(db, claim(db, due)[0], [], due);
+  result = feed(db, due); assert.deepEqual(result, { items: [], checkedAt: due, stale: false });
+  finish(db, claim(db, due + minute)[0], "failed", due + minute);
+  assert.deepEqual(feed(db, due + minute), { items: [], checkedAt: due, stale: true });
+});
+
+test("every published HTTP brand link is passed unchanged to the HTTPS-only reader; other schemes are skipped", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
+  db.exec("UPDATE brands SET link='http://legacy.example/promo' WHERE id='A'; UPDATE brands SET link='ftp://unavailable.example/' WHERE id='B'");
+  assert.deepEqual(claim(db, now, 2).map(r => [r.brandId, r.url]), [["A", "http://legacy.example/promo"]]);
+});
+
+test("a directory of 33 active brands can display each provider's five rows in fair source order", t => {
+  const db = database(); t.after(() => db.close());
+  for (let i = 0; i < 33; i++) add(db, `Brand${i}`, i);
+  for (const current of claim(db, now, 33)) {
+    finish(db, current, Array.from({ length: 5 }, (_, j) => row(String(j), String(j + 1))));
+  }
+  const result = feed(db);
+  assert.equal(result.items.length, 165);
+  for (let i = 0; i < 33; i++) {
+    assert.equal(result.items[i].brandName, `Brand${i}`);
+    assert.deepEqual(result.items.filter(r => r.brandName === `Brand${i}`).map(r => r.amount), ["1", "2", "3", "4", "5"]);
+  }
+});
+
+test("late responses cannot overwrite a newer lease, changed link, unpublished or recreated brand", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  const original = claim(db)[0], reclaimed = claim(db, now + 3 * minute)[0];
+  assert.notEqual(original.lease, reclaimed.lease); assert.equal(finish(db, original, [row("late")], now + 3 * minute), false);
+  finish(db, reclaimed, [row("new")], now + 3 * minute);
+  const toOldUrl = claim(db, now + 4 * minute)[0];
+  db.exec("UPDATE brands SET link='https://replacement.example' WHERE id='A'");
+  assert.deepEqual(feed(db).items, []); assert.equal(finish(db, toOldUrl, [row("late")], now + 4 * minute), false);
+  db.prepare("UPDATE brands SET link=? WHERE id='A'").run(original.url);
+  const pending = claim(db, now + 4 * minute)[0];
+  db.exec("UPDATE brands SET published=0; UPDATE brands SET published=1");
+  assert.equal(finish(db, pending, [row("unpublished")], now + 4 * minute), false);
+  const deleted = claim(db, now + 4 * minute)[0]; db.exec("DELETE FROM brands"); add(db, "A");
+  assert.equal(finish(db, deleted, [row("old-brand")], now + 4 * minute), false);
+});
+
+test("separate workers share durable leases and recover the same snapshot after restarting", () => {
+  const filename = path.join(fixture, "restarted.sqlite");
+  const first = database(filename), peer = database(filename);
+  try {
+    add(first, "A");
+    const pending = claim(first)[0];
+    assert.deepEqual(claim(peer), []);
+    assert.equal(finish(first, pending, [row("trusted")]), true);
+    assert.equal(feed(peer).items.length, 1);
+  } finally { first.close(); peer.close(); }
+  const reopened = database(filename);
+  try {
+    assert.equal(feed(reopened).items[0].amount, "125.00");
+    assert.deepEqual(claim(reopened, now + minute - 1), []);
+    assert.equal(claim(reopened, now + minute).length, 1);
+  } finally { reopened.close(); }
+});
+
+test("invalid or conflicting source responses are atomic, preserved longer on failure, and eventually disappear", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  finish(db, claim(db)[0], [row("trusted")]); const pending = claim(db, now + minute)[0];
+  for (const invalid of [[row("one", "0.00")], [row("one", "RM 12")], [row("one", "2", now + 10 * minute)],
+    [row("same", "2"), row("same", "9")], Array.from({ length: 501 }, (_, n) => row(String(n)))]) {
+    assert.throws(() => finish(db, pending, invalid, now + minute));
+    assert.equal(feed(db).items[0].amount, "125.00");
+  }
+  finish(db, pending, "failed", now + minute);
+  const result = feed(db, now + 1_441 * minute);
+  assert.equal(result.items.length, 0); assert.equal(result.stale, true);
+});
+
+test("rechecking an unchanged undated withdrawal never invents a newer event time", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  finish(db, claim(db)[0], [row("unchanged")]);
+  const later = now + 1_441 * minute;
+  finish(db, claim(db, later)[0], [row("unchanged"), row("historical", "3.00", now), row("newly-seen", "4.20")], later);
+  const result = feed(db, later);
+  assert.deepEqual(result.items.map(r => [r.amount, r.occurredAt, r.checkedAt]), [["4.20", null, later]]);
+});
+
+test("one worker continues serving other brands when a source is slow or fails and respects the concurrency limit", async t => {
+  const source = require(path.join(fixture, "withdrawal-source.js"));
+  const worker = require(path.join(fixture, "withdrawal-worker.js"));
+  const db = database(); t.after(() => db.close());
+  t.after(() => { delete globalThis.brandWithdrawalWorkerStarted; });
+  for (const name of ["A", "B", "C", "D"]) add(db, name);
+  const originalClaim = store.claimWithdrawalSources, originalFinish = store.finishWithdrawalCheck;
+  t.mock.method(store, "claimWithdrawalSources", n => originalClaim(n, now, db));
+  t.mock.method(store, "finishWithdrawalCheck", (claim, result) => originalFinish(claim, result, now, db));
+  let interval;
+  const timers = t.mock.method(globalThis, "setInterval", callback => {
+    interval = callback;
+    return { unref() {} };
+  });
+  const pending = new Map();
+  const reads = t.mock.method(source, "readBrandWithdrawals", url => new Promise((resolve, reject) => {
+    pending.set(url, { resolve, reject });
+  }));
+  function sourceUrl(id) { return `https://${id}.example/site`; }
+  async function settle() {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  worker.startWithdrawalWorker(); worker.startWithdrawalWorker(); interval();
+  assert.equal(timers.mock.callCount(), 1);
+  assert.equal(reads.mock.callCount(), 2);
+  pending.get(sourceUrl("b")).reject(new Error("timeout"));
+  await settle();
+  assert.equal(reads.mock.callCount(), 3);
+  pending.get(sourceUrl("c")).resolve([row("c")]);
+  await settle();
+  assert.equal(reads.mock.callCount(), 4);
+  assert.deepEqual(feed(db).items.map(r => r.brandName), ["C"]);
+  pending.get(sourceUrl("a")).resolve(null);
+  pending.get(sourceUrl("d")).resolve([]);
+  await settle();
+  interval(); assert.equal(reads.mock.callCount(), 4);
+});
