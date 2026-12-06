@@ -5,6 +5,17 @@ import { BlockList, isIP, type LookupFunction } from "node:net";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 
+export class WithdrawalRetryAfterError extends Error {
+  readonly retryAfterAt: number;
+  constructor(retryAfterAt: number) { super("Withdrawal source requested a later retry"); this.retryAfterAt = retryAfterAt; }
+}
+function retryAt(value: string | undefined, now: number) {
+  if (!value) return null;
+  const time = /^\d+$/.test(value.trim()) ? now + Number(value.trim()) * 1000
+    : /^[A-Za-z]{3},/.test(value) ? Date.parse(value) : NaN;
+  return Number.isSafeInteger(time) && time > now && time < 8640000000000000 ? time : null;
+}
+
 const MAX_BYTES = 4 * 1024 * 1024;
 const DEADLINE_MS = 10_000;
 const MAX_REDIRECTS = 3;
@@ -109,6 +120,10 @@ export async function fetchWithdrawalSource(input: string, options: WithdrawalFe
         if (body !== undefined || redirect >= MAX_REDIRECTS || !response.headers.location) throw new Error("Unsupported withdrawal redirect");
         url = publicWithdrawalUrl(new URL(response.headers.location, url).href);
         continue;
+      }
+      if (response.statusCode === 429 || response.statusCode === 503) {
+        const time = retryAt(response.headers["retry-after"], Date.now());
+        if (time !== null) throw new WithdrawalRetryAfterError(time);
       }
       if (response.statusCode !== 200) throw new Error("Withdrawal source unavailable");
       const contentType = (response.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();

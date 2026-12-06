@@ -3,6 +3,7 @@
 import { Component, createRef, memo, startTransition, useEffect, useMemo, useState } from 'react';
 import { isSafeImageUrl } from '../lib/image-url';
 import { formatWithdrawalAmount } from '../lib/withdrawal-format';
+import { subscribeWithdrawalChanges } from '../lib/withdrawal-live-client';
 import type { PublicWithdrawalFeed, PublicWithdrawalItem } from '../lib/withdrawal-types';
 import './live-withdrawals.css';
 
@@ -29,7 +30,6 @@ const copy = {
 };
 const locales = { EN: 'en-GB', BM: 'ms-MY', '中文': 'zh-CN' };
 const previewSize = 8;
-const pollMs = 60_000;
 
 function timestamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000;
@@ -160,52 +160,31 @@ export default function LiveWithdrawals({ initialFeed, lang, brandSlug, brandNam
   const format = useMemo(() => new Intl.DateTimeFormat(locales[lang], {
     timeZone: 'Asia/Kuala_Lumpur', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }), [lang]);
-  const endpoint = brandSlug ? '/api/withdrawals?brand=' + encodeURIComponent(brandSlug) : '/api/withdrawals';
-
   useEffect(() => {
-    let stopped = false;
-    let timer: number | undefined;
-    let pending: AbortController | undefined;
-    function schedule(delay = pollMs) {
-      window.clearTimeout(timer);
-      if (!stopped && !document.hidden) timer = window.setTimeout(refresh, delay);
-    }
-    async function refresh() {
-      if (stopped || document.hidden || pending) return;
-      const controller = new AbortController();
-      pending = controller;
-      const deadline = window.setTimeout(() => controller.abort(), 10_000);
+    const query = brandSlug ? '?brand=' + encodeURIComponent(brandSlug) : '';
+    const endpoint = '/api/withdrawals' + query;
+    let active = true;
+    const unsubscribe = subscribeWithdrawalChanges('/api/withdrawals/events' + query, async (signal: AbortSignal) => {
+      if (!active || signal.aborted) return;
       try {
-        const response = await fetch(endpoint, { signal: controller.signal, cache: 'no-store' });
+        const response = await fetch(endpoint, { signal, cache: 'no-store' });
+        if (!active || signal.aborted) return;
         if (brandSlug && response.status === 404) {
-          if (!stopped) { setFeed(emptyFeed); setLoadFailed(false); }
+          setFeed(emptyFeed); setLoadFailed(false);
           return;
         }
         if (!response.ok) throw new Error('Withdrawal feed unavailable');
         const result: unknown = await response.json();
+        if (!active || signal.aborted) return;
         if (!validFeed(result) || (brandSlug && result.items.some(item => item.brandSlug !== brandSlug))) throw new Error('Invalid withdrawal feed');
-        if (!stopped) startTransition(() => { setFeed(previous => reconcile(previous, result)); setLoadFailed(false); });
-      } catch {
-        if (!stopped) setLoadFailed(true);
-      } finally {
-        window.clearTimeout(deadline);
-        pending = undefined;
-        schedule();
+        startTransition(() => { setFeed(previous => reconcile(previous, result)); setLoadFailed(false); });
+      } catch (error) {
+        if (active && !signal.aborted) setLoadFailed(true);
+        throw error;
       }
-    }
-    function visibilityChanged() {
-      window.clearTimeout(timer);
-      if (!document.hidden) void refresh();
-    }
-    schedule(initialFeed.checkedAt === null && initialFeed.lastAttemptAt === undefined ? 1_000 : pollMs);
-    document.addEventListener('visibilitychange', visibilityChanged);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-      pending?.abort();
-      document.removeEventListener('visibilitychange', visibilityChanged);
-    };
-  }, [endpoint, brandSlug, initialFeed.checkedAt, initialFeed.lastAttemptAt]);
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [brandSlug]);
 
   const delayed = loadFailed || feed.stale;
   const scopedItems = useMemo(() => brandSlug ? feed.items.filter(item => item.brandSlug === brandSlug) : feed.items, [brandSlug, feed.items]);

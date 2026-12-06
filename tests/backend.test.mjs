@@ -13,7 +13,7 @@ import ts from 'typescript';
 // auth checks can run without a Next request context or touching app data.
 const fixture = mkdtempSync(path.join(tmpdir(), 'directory-backend-'));
 writeFileSync(path.join(fixture, 'package.json'), '{"type":"commonjs"}');
-for (const name of ['sqlite', 'directory', 'public-brand-pages', 'brand-links', 'withdrawal-fetch', 'server-directory', 'auth-core', 'session-store', 'origin-guard', 'image-url', 'image-media']) {
+for (const name of ['sqlite', 'directory', 'public-brand-pages', 'brand-links', 'withdrawal-fetch', 'withdrawal-events', 'server-directory', 'auth-core', 'session-store', 'origin-guard', 'image-url', 'image-media']) {
   const source = readFileSync(new URL(`../app/lib/${name}.ts`, import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } });
   writeFileSync(path.join(fixture, `${name}.js`), outputText);
@@ -240,3 +240,39 @@ test.after(() => {
   rmSync(fixture, { recursive: true, force: true });
 });
 
+
+test('only committed, withdrawal-visible brand changes invalidate the right streams', async t => {
+  const events = require(path.join(fixture, 'withdrawal-events.js'));
+  const seen = [];
+  t.mock.method(events, 'publishWithdrawalChange', event => {
+    assert.equal(sqlite.getSqlite().isTransaction, false, 'notification must follow commit');
+    seen.push(event);
+  });
+  const [original] = (await directory.readDirectory(true)).brands;
+  let fields = { ...original, id: 'stream-brand', name: 'Stream brand', slug: 'stream-brand',
+    category: 'All', published: false, sortOrder: 41, imageUrl: '' };
+  function expect(slugs, publicChanged = true, adminChanged = true) {
+    assert.deepEqual(seen.splice(0), slugs.map(brandSlug => ({ brandSlug, publicChanged, adminChanged })));
+  }
+  function edit(changes) {
+    fields = { ...fields, ...changes };
+    return directory.updateBrand(fields.id, fields);
+  }
+  directory.createBrand(fields); expect([]);
+  edit({ name: 'Private draft' }); expect([]);
+  edit({ published: true }); expect(['stream-brand']);
+  edit({ tagline: 'Editorial change' }); expect([]);
+  edit({ sortOrder: 42 }); expect(['stream-brand'], false, true);
+  edit({ imageUrl: '/images/stream-cover.png' }); expect(['stream-brand'], true, false);
+  edit({ slug: 'stream-renamed' }); expect(['stream-brand', 'stream-renamed']);
+  const url = 'https://source.example/private-config';
+  edit({ withdrawalSourceChange: { url, expectedUrl: null } }); expect(['stream-renamed']);
+  assert.throws(() => directory.updateBrand(fields.id, { ...fields, name: 'discard',
+    withdrawalSourceChange: { url: null, expectedUrl: 'https://other.example/' } }));
+  expect([]);
+  edit({ published: false }); expect(['stream-renamed']);
+  edit({ name: 'Draft change' }); expect([]);
+  edit({ published: true }); expect(['stream-renamed']);
+  assert.equal(directory.deleteBrand(fields.id), true); expect(['stream-renamed']);
+  assert.equal(directory.deleteBrand(fields.id), false); expect([]);
+});

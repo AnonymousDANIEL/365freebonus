@@ -169,8 +169,11 @@ function SettingsImageField({ field, label, detail, value, filename, uploading, 
   </div>;
 }
 
-async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+async function request<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
   const file = body instanceof Blob ? body : null;
   const timer = setTimeout(() => controller.abort(), file ? 60000 : 20000);
   try {
@@ -181,7 +184,7 @@ async function request<T>(path: string, method = "GET", body?: unknown): Promise
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") throw new Error("连接超时，请检查网络后重试。");
     throw error;
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); signal?.removeEventListener("abort", cancel); }
 }
 
 function imageUploadError(file: File): string {

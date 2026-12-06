@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { publishWithdrawalChange } from "./withdrawal-events";
 import { normalizeWithdrawalSourceUrl } from "./withdrawal-fetch";
 import { getSqlite } from "./sqlite";
 import { publicBrandDetailPath } from "./public-brand-pages";
@@ -139,6 +140,19 @@ function enqueuePromotion(db: ReturnType<typeof getSqlite>, brandId: string, now
   `).run(brandId, randomUUID(), now);
 }
 
+/** Dispatch after the write commits. Draft-only edits never invalidate public streams. */
+function notifyWithdrawalBrandChange(before: ManagedBrand | null, after: ManagedBrand | null, now: number) {
+  const old = before && isBrandPublished(before, now) ? before : null;
+  const next = after && isBrandPublished(after, now) ? after : null;
+  if (!old && !next) return;
+  const visibilityOrSource = !old || !next || old.slug !== next.slug || old.withdrawalUrl !== next.withdrawalUrl;
+  const publicChanged = visibilityOrSource || old?.name !== next?.name || old?.imageUrl !== next?.imageUrl;
+  const adminChanged = visibilityOrSource || old?.name !== next?.name || old?.link !== next?.link || old?.sortOrder !== next?.sortOrder;
+  if (!publicChanged && !adminChanged) return;
+  if (old) publishWithdrawalChange({ brandSlug: old.slug, publicChanged, adminChanged });
+  if (next && next.slug !== old?.slug) publishWithdrawalChange({ brandSlug: next.slug, publicChanged, adminChanged });
+}
+
 export function createBrand(input: BrandWriteInput & { id: string }, now = Date.now()): ManagedBrand {
   const db = initializeDirectory();
   const category = normalizeBrandCategory(input.category);
@@ -156,12 +170,15 @@ export function createBrand(input: BrandWriteInput & { id: string }, now = Date.
     if (withdrawalUrl !== null) db.prepare("UPDATE brands SET withdrawal_url=? WHERE id=?").run(withdrawalUrl, brand.id);
     if (category !== "All") enqueuePromotion(db, brand.id, now);
     db.exec("COMMIT");
-    return { ...brand, withdrawalUrl };
   } catch (error) { db.exec("ROLLBACK"); throw error; }
+  const created = { ...brand, withdrawalUrl };
+  notifyWithdrawalBrandChange(null, created, now);
+  return created;
 }
 
 export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()): ManagedBrand | null {
   const db = initializeDirectory();
+  let before: ManagedBrand, after: ManagedBrand;
   db.exec("BEGIN IMMEDIATE");
   try {
     const row = db.prepare(`SELECT ${brandColumns}, withdrawal_url AS withdrawalUrl FROM brands WHERE id=?`).get(id);
@@ -209,13 +226,20 @@ export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()
       // Preserve that revision/status so completed deliveries stay deduplicated.
       db.prepare("UPDATE telegram_promotion_outbox SET created_at=? WHERE brand_id=?").run(now, id);
     }
+    before = { ...previous, withdrawalUrl: currentUrl };
+    after = { ...brand, withdrawalUrl };
     db.exec("COMMIT");
-    return { ...brand, withdrawalUrl };
   } catch (error) { db.exec("ROLLBACK"); throw error; }
+  notifyWithdrawalBrandChange(before, after, now);
+  return after;
 }
 
 export function deleteBrand(id: string): boolean {
-  return Boolean(initializeDirectory().prepare("DELETE FROM brands WHERE id=?").run(id).changes);
+  const row = initializeDirectory().prepare("DELETE FROM brands WHERE id=? RETURNING slug,published,publish_at").get(id);
+  if (row?.published === 1 && (row.publish_at === null || Number(row.publish_at) <= Date.now())) {
+    publishWithdrawalChange({ brandSlug: String(row.slug), publicChanged: true, adminChanged: true });
+  }
+  return Boolean(row);
 }
 
 type OptionalSettings = Pick<SiteSettings, "coverImageUrl" | "avatarImageUrl" | "whatsappUrl" | "whatsappEnabled" | "telegramUrl" | "telegramEnabled" | "facebookUrl" | "facebookEnabled">;

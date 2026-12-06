@@ -102,3 +102,13 @@ test('caller cancellation stops work before DNS', async t => {
   await assert.rejects(fetchWithdrawalSource(base, {signal: AbortSignal.abort()}));
   assert.equal(calls.length, 0);
 });
+
+test('valid provider Retry-After is propagated for throttling and unavailable responses', async t => {
+  const instant = Date.UTC(2026, 11, 7);
+  t.mock.method(Date, 'now', () => instant);
+  publicSite(t, [{status:429, headers:{'retry-after':'120'}},{status:503,headers:{'retry-after':new Date(instant+240000).toUTCString()}},
+    {status:403,headers:{'retry-after':'500'}}]);
+  await assert.rejects(fetchWithdrawalSource(base), e => e.retryAfterAt === instant + 120000);
+  await assert.rejects(fetchWithdrawalSource(base), e => e.retryAfterAt === instant + 240000);
+  await assert.rejects(fetchWithdrawalSource(base), e => !e.retryAfterAt);
+});

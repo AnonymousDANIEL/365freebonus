@@ -23,6 +23,7 @@ function load(react = React, globals = {}) {
   const mod = { exports: {} };
   vm.runInNewContext(code, { module: mod, exports: mod.exports, AbortController, ...globals, require(name) {
     if (name === '../lib/image-url') return images.exports;
+    if (name === '../lib/withdrawal-live-client') return { subscribeWithdrawalChanges: globals.subscribeWithdrawalChanges };
     if (name === '../lib/withdrawal-format') return formatter.exports;
     if (name === 'react') return react;
     if (name.endsWith('.css')) return {};
@@ -139,68 +140,75 @@ test('first render limits rows on a long feed', () => {
   assert.match(html, /aria-expanded="false">Show more records/);
 });
 
-test('poll failures preserve good records, hidden tabs pause, and a valid response restores the feed', async () => {
-  const timers = new Map(), listeners = new Map(), states = [], requests = [];
-  let effect, cursor = 0, timerId = 0;
-  const document = { hidden: false, addEventListener: (name, callback) => listeners.set(name, callback), removeEventListener: name => listeners.delete(name) };
-  const window = { setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; }, clearTimeout: id => timers.delete(id) };
-  const react = { ...React, startTransition: fn => fn(), useMemo: fn => fn(), useEffect: fn => { effect = fn; }, useState(value) {
-    const i = cursor++; states[i] ??= value; return [states[i], next => { states[i] = typeof next === 'function' ? next(states[i]) : next; }];
-  } };
-  const refreshed = { ...initialFeed, items: [
-    { ...item, id: 'newest-row', brandName: 'Zeta', amount: '9.00', game: 'LUCKY365' },
-    item,
-  ] };
-  const outcomes = [
-    { ok: false },
-    { ok: true, json: async () => ({ ...initialFeed, items: [{ ...item, checkedAt: -1 }] }) },
-    { ok: true, json: async () => ({ ...initialFeed, items: [{ ...item, game: { unexpected: 'field' } }] }) },
-    { ok: true, json: async () => refreshed },
-  ];
-  const View = load(react, { window, document, fetch: async (url, options) => { requests.push([url, options]); return outcomes.shift(); } });
-  View({ initialFeed, lang: 'EN' });
+// The transport has separate lifecycle, retry and reconnection tests. Drive its invalidation
+// callback here to test actual HTTP snapshots, brand isolation and component teardown.
+function liveView(brandSlug) {
+  const states = [], requests = [], streams = [], responses = [];
+  let effect, refresh, stopped = false;
+  const react = { ...React, startTransition: fn => fn(), useMemo: fn => fn(), useEffect: fn => { effect = fn; },
+    useState(value) { const i = states.length; states.push(value); return [value, next => {
+      states[i] = typeof next === 'function' ? next(states[i]) : next;
+    }]; } };
+  const view = load(react, {
+    subscribeWithdrawalChanges(path, handler) { streams.push(path); refresh = handler; return () => { stopped = true; }; },
+    fetch(url, opts) { requests.push([url, opts]); return Promise.resolve(responses.shift()); },
+  });
+  view({ initialFeed, lang: 'EN', brandSlug });
   const cleanup = effect();
-  async function poll() {
-    const tick = [...timers].find(([, timer]) => timer.delay === 60_000);
-    assert.ok(tick); timers.delete(tick[0]); await tick[1].fn();
+  const change = (response, signal = new AbortController().signal) => { responses.push(response); return refresh(signal); };
+  return { states, requests, streams, change, cleanup, isStopped: () => stopped };
+}
+const snapshot = items => ({ ok: true, json: async () => ({ ...initialFeed, items }) });
+
+test('homepage subscribes to changes and retains the last good records through a failed snapshot', async () => {
+  const h = liveView();
+  assert.deepEqual(h.streams, ['/api/withdrawals/events']);
+  assert.equal(h.requests.length, 0);
+  await assert.rejects(h.change({ ok: false }), /unavailable/);
+  assert.equal(h.states[0], initialFeed);
+  assert.equal(h.states[1], true);
+  for (const invalid of [{ ...item, checkedAt: -1 }, { ...item, game: { unexpected: 'field' } }]) {
+    await assert.rejects(h.change(snapshot([invalid])), /Invalid withdrawal feed/);
+    assert.equal(h.states[0], initialFeed);
   }
-  await poll();
-  assert.equal(states[0], initialFeed);
-  assert.equal(states[1], true);
-  await poll();
-  assert.equal(states[0], initialFeed);
-  await poll();
-  assert.equal(states[0], initialFeed);
-  document.hidden = true; listeners.get('visibilitychange')();
-  assert.equal(timers.size, 0);
-  document.hidden = false; listeners.get('visibilitychange')();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(states[0].items.map(row => row.game), ['LUCKY365', 'JILI']);
-  assert.equal(states[1], false);
-  assert.deepEqual(requests.map(([url]) => url), Array(4).fill('/api/withdrawals'));
-  cleanup();
-  assert.equal(timers.size, 0);
-  assert.equal(listeners.size, 0);
+  const newest = { ...item, id: 'newest-row', brandName: 'Zeta', amount: '9.00', game: 'LUCKY365' };
+  const signal = new AbortController().signal;
+  await h.change(snapshot([newest, item]),signal);
+  assert.deepEqual(h.states[0].items.map(row => row.game), ['LUCKY365', 'JILI']);
+  assert.equal(h.states[0].items[1], item);
+  assert.equal(h.states[1], false);
+  assert.ok(h.requests.every(([url, opts]) => url === '/api/withdrawals' && opts.cache === 'no-store'));
+  assert.equal(h.requests.at(-1)[1].signal, signal);
+  h.cleanup(); assert.ok(h.isStopped());
 });
 
-test('scoped polling preserves unchanged rows and clears a revoked source without fetching the directory feed', async () => {
-  const states = [], timers = new Map(), queries = []; let effect, cursor = 0, seq = 0;
-  const document = { hidden: false, addEventListener() {}, removeEventListener() {} };
-  const window = { setTimeout(fn, delay) { timers.set(++seq, { fn, delay }); return seq; }, clearTimeout(id) { timers.delete(id); } };
-  const react = { ...React, useMemo: fn => fn(), useEffect: fn => { effect = fn; }, startTransition: fn => fn(),
-    useState(value) { const i = cursor++; states[i] ??= value; return [states[i], update => { states[i] = typeof update === 'function' ? update(states[i]) : update; }]; } };
-  const next = { ...item, id: 'fresh', amount: '1500' }, freshCheck = { ...item, checkedAt: item.checkedAt + 60_000 };
-  const res = items => ({ ok: true, json: async () => ({ ...initialFeed, checkedAt: freshCheck.checkedAt, items }) });
-  const responses = [res([freshCheck]), res([{ ...item, brandSlug: 'another' }]), res([next, freshCheck]), { status: 404, ok: false }];
-  const view = load(react, { document, window, fetch: async url => { queries.push(url); return responses.shift(); } });
-  view({ initialFeed, lang: 'EN', brandSlug: item.brandSlug }); const cleanup = effect();
-  async function poll() {
-    const [id, { fn }] = [...timers].find(([,v]) => v.delay === 60_000); timers.delete(id); await fn();
+test('a scoped change reads only the subscribed brand and revocation clears its old records', async () => {
+  const h = liveView(item.brandSlug);
+  assert.deepEqual(h.streams, ['/api/withdrawals/events?brand=test-brand']);
+  const next = { ...item, id: 'fresh', amount: '1500' }, checked = { ...item, checkedAt: item.checkedAt + 60_000 };
+  await h.change(snapshot([checked])); assert.equal(h.states[0], initialFeed);
+  await assert.rejects(h.change(snapshot([{ ...item, brandSlug: 'another' }])), /Invalid withdrawal feed/);
+  assert.equal(h.states[0], initialFeed);
+  await h.change(snapshot([next, checked])); assert.equal(h.states[0].items[1], item); assert.equal(h.states[0].items[0].id, 'fresh');
+  await h.change({ status: 404, ok: false }); assert.equal(h.states[0].items.length, 0); assert.equal(h.states[1], false);
+  assert.ok(h.requests.every(([url]) => url === '/api/withdrawals?brand=test-brand'));
+  h.cleanup();
+});
+
+test('an obsolete pending snapshot cannot update a hidden or unmounted brand view', async () => {
+  for (const leave of ['abort', 'unmount']) {
+    const h = liveView(item.brandSlug), controller = new AbortController();
+    let resolveBody, started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const pending = h.change({ ok: true, json() {
+      started(); return new Promise(resolve => { resolveBody = resolve; });
+    } }, controller.signal);
+    await ready;
+    if (leave === 'abort') controller.abort(); else h.cleanup();
+    resolveBody({ ...initialFeed, items: [] });
+    await pending;
+    assert.equal(h.states[0],initialFeed); assert.equal(h.states[1],false);
+    if (leave === 'abort') h.cleanup();
+    assert.ok(h.isStopped());
   }
-  await poll(); assert.equal(states[0], initialFeed);  // Timestamp-only update performed no view change.
-  await poll(); assert.equal(states[0], initialFeed); assert.equal(states[1], true);
-  await poll(); assert.equal(states[0].items[1], item); assert.equal(states[0].items[0].id, 'fresh');
-  await poll(); assert.equal(states[0].items.length, 0); assert.equal(states[1], false);
-  assert.deepEqual(queries, Array(4).fill('/api/withdrawals?brand=test-brand'));
-  cleanup();
 });

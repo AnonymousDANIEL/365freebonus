@@ -14,5 +14,12 @@ export async function register() {
       console.info("Withdrawal settings import", result.status, "total", result.total, "changed", result.changed, "unchanged", result.unchanged);
     } catch { console.error("Withdrawal settings import failed. Existing settings were retained."); }
   }
-  startWithdrawalWorker();
+  const { createWithdrawalPublicationClock } = await import("./app/lib/withdrawal-publication-clock");
+  const { publishWithdrawalChange } = await import("./app/lib/withdrawal-events");
+  const { getSqlite } = await import("./app/lib/sqlite");
+  startWithdrawalWorker(createWithdrawalPublicationClock(
+    (after, through) => getSqlite().prepare("SELECT slug FROM brands WHERE published=1 AND publish_at>? AND publish_at<=?")
+      .all(after, through).map(row => String(row.slug)),
+    brandSlug => publishWithdrawalChange({ brandSlug, publicChanged: false, adminChanged: true }),
+  ));
 }

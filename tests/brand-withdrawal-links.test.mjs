@@ -154,6 +154,7 @@ test("an independently configured homepage becomes a sanitized public withdrawal
   assert.equal(withdrawalStore.finishWithdrawalCheck(claim, await read(claim.url)), true);
   assert.deepEqual(calls, [configured]);
   const published = publicFeed.GET(new Request(origin + "/api/withdrawals")); assert.equal(published.status, 200);
+  assert.equal(published.headers.get("cache-control"), "no-store");
   const feed = await published.json();
   assert.deepEqual(feed.items.map(row => [row.brandName, row.currency, row.amount, row.game]),
     [["homepage-payouts", "MYR", "25.88", "Game Studio"], ["homepage-payouts", "MYR", "50.10", "Game Studio"]]);
@@ -173,13 +174,14 @@ test("public brand feed scopes rows and rejects ambiguous, private or unknown br
   const beta = await create(body("beta-feed", change(sourceB)));
   await create(body("no-source-feed"));
   await create(body("hidden-feed", { published: false, ...change(sourceA) }));
-  const claims = withdrawalStore.claimWithdrawalSources(10);
-  assert.equal(claims.length,2);
-  for (const claim of claims) {
+  const processed = new Set();
+  for (let claims; (claims = withdrawalStore.claimWithdrawalSources(10)).length;) for (const claim of claims) {
+    processed.add(claim.brandId);
     assert.ok([alpha.id,beta.id].includes(claim.brandId));
     withdrawalStore.finishWithdrawalCheck(claim, [{ key: 'private-reference', game: claim.brandId===alpha.id?'JILI':'META2',
       amount: '1.00', currency: 'MYR', occurredAt: null }]);
   }
+  assert.equal(processed.size,2);
   const get = query => publicFeed.GET(new Request(origin + "/api/withdrawals" + query));
   const response = get("?brand=alpha-feed");
   assert.equal(response.status, 200);

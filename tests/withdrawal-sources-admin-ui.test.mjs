@@ -11,7 +11,7 @@ const code = ts.transpileModule(readFileSync(new URL("../app/[adminPath]/Withdra
 const brand = id => ({ brandId: id, brandName: id, brandUrl: `https://${id}.example.com/`, customUrl: null, effectiveUrl: null, status: "unconfigured", checkedAt: null, verifiedAt: null, nextCheckAt: null, recentRecords: [], recordCount: 0 });
 function harness(initialSources, getRecords) {
   const hooks = [], calls = [], jsx = (type, props) => ({ type, props });
-  let cursor, tree, tick, mount, cleanup, serverRows = initialSources;
+  let cursor, tree, tick, mount, cleanup, state, serverRows = initialSources;
   const mod = { exports: {} };
   const react = {
     useState(initial) { const i = cursor++; if (!(i in hooks)) hooks[i] = initial; return [hooks[i], v => { hooks[i] = typeof v === "function" ? v(hooks[i]) : v; }]; },
@@ -20,8 +20,13 @@ function harness(initialSources, getRecords) {
     useEffect(fn) { const i = cursor++; if (!hooks[i]) { hooks[i] = true; mount = fn; } },
   };
   vm.runInNewContext(code, { module: mod, exports: mod.exports, Error, Intl, document: { hidden: false },
-    window: { setInterval(fn) { tick = fn; return 42; }, clearInterval() {} },
+    window: {},
     require(name) {
+      if (name === "../lib/withdrawal-live-client") return { subscribeWithdrawalChanges(url, read, onState) {
+        assert.equal(url, "/api/admin/withdrawal-sources/events");
+        const request = new AbortController(); state = onState;
+        tick = () => read(request.signal); state("live"); void tick(); return () => request.abort();
+      } };
       if (name === "../lib/withdrawal-format") return withdrawalFormat;
       if (name === "react") return react;
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx };
@@ -55,7 +60,7 @@ function harness(initialSources, getRecords) {
     assert.ok(hit, label || type); return hit.props;
   }
   render();
-  return { calls, find, settle, cleanup: () => cleanup(), refresh: async () => { tick(); await settle(); },
+  return { calls, find, settle, cleanup: () => cleanup(), refresh: async () => { await tick(); await settle(); }, notifyState(value) { state(value); render(); },
     change(type, value) { find("input", type).onChange({ target: { value } }); render(); },
     replace(rows) { serverRows = rows; },
     async submit() { find("form").onSubmit({ preventDefault() {} }); await settle(); },
@@ -96,20 +101,23 @@ test("restricted, empty, unsupported and unconfigured sources have distinct resu
   const row = { ...brand("first"), customUrl: "https://feed.example/", nextCheckAt: 1796529600000 };
   const h = harness([{ ...row, status: "restricted" }]); t.after(h.cleanup); await h.settle();
   assert.ok(h.find("p", "每 1 分钟自动重试")); assert.throws(() => h.find("table"));
-  assert.ok(h.find("dt", "下次计划检查"));
+  assert.ok(h.find("dd", "后台自动重试")); assert.throws(() => h.find("dt", "下次重试"));
   h.replace([{ ...row, status: "empty" }]); await h.refresh(); assert.ok(h.find("p", "目前没有记录")); assert.ok(h.find("span", "0 条"));
   h.replace([{ ...row, status: "unsupported" }]); await h.refresh(); assert.ok(h.find("p", "没有可识别的公开提款列表"));
-  h.replace([brand("first")]); await h.refresh(); assert.ok(h.find("dd", "未排期"));
+  h.replace([brand("first")]); await h.refresh(); assert.ok(h.find("dd", "未设置来源"));
   assert.throws(() => h.find("table")); assert.throws(() => h.find("p", "每 1 分钟自动重试"));
 });
 
-test("verified records show grouped amounts and games, keeping check times separate while polls update the selected brand", async t => {
+test("verified records show grouped amounts and games, keeping check times separate as change notifications update the selected brand", async t => {
   const row = { ...brand("first"), customUrl: "https://safe-feed.example/", recordCount: 2, verifiedAt: 1796529600000,
     recentRecords: [{ id: "first", amount: "1234567.89", currency: "MYR", game: "JILI", occurredAt: null }, { id: "second", amount: "11.30", currency: "SGD", game: null, occurredAt: 1796529600000 }] };
   const h = harness([{ ...row, status: "ok" }]); t.after(h.cleanup); await h.settle();
   assert.ok(h.find("td", "1,234,567.89")); assert.ok(h.find("td", "SGD"));
+  assert.ok(h.find("dd", "检测到变化即更新")); assert.throws(() => h.find("dt", "下次计划检查"));
+  h.notifyState("reconnecting"); assert.ok(h.find("dd", "正在重连")); assert.ok(h.find("td", "JILI"));
+  h.notifyState("live");
   assert.ok(h.find("th", "游戏")); assert.ok(h.find("td", "JILI")); assert.ok(h.find("td", "—"));
-  assert.throws(() => h.find("th", "来源公布时间")); assert.ok(h.find("span", "上次成功读取")); assert.ok(h.find("table"));
+  assert.throws(() => h.find("th", "来源公布时间")); assert.ok(h.find("span", "上次同步时的成功读取")); assert.ok(h.find("table"));
   const update = { ...row, status: "ok", verifiedAt: row.verifiedAt + 60_000,
     recentRecords: [{ id: "new", amount: "1000.00", currency: "MYR", game: "MEGA888", occurredAt: null }, row.recentRecords[0]] };
   h.replace([update]); await h.refresh();
@@ -134,7 +142,7 @@ test("full records load only on demand and can be collapsed back to the ten-row 
   await h.click("收起记录"); assert.throws(() => h.find("td", "5,112.90")); assert.ok(h.find("td", "5,109.90"));
 });
 
-test("an expanded list stays open and refreshes new amounts and games on the next poll", async t => {
+test("an expanded list stays open and refreshes new amounts and games on the next change notification", async t => {
   let source = withRecords("Current"), all = rows;
   const h = harness([source], () => ({ brandId: source.brandId, verifiedAt: source.verifiedAt, records: all }));
   t.after(h.cleanup); await h.settle(); await h.click("查看全部 13 条");
@@ -145,6 +153,20 @@ test("an expanded list stays open and refreshes new amounts and games on the nex
   h.replace([source]); await h.refresh();
   assert.ok(h.find("button", "收起记录")); assert.ok(h.find("td", "5,112.90")); assert.ok(h.find("td", "999.00"));
   assert.deepEqual(Array.from(h.find("tbody").children, tr => tr.props.children[1].props.children), all.map(r => r.game));
+});
+
+test("a change at another brand never reloads an expanded, unchanged selection even when its check time advances", async t => {
+  let a = { ...withRecords("A"), revision: "a1" }, b = { ...withRecords("B"), revision: "b1" };
+  const h = harness([a, b], () => ({ brandId: a.brandId, revision: a.revision, verifiedAt: a.verifiedAt + 10_000, records: rows }));
+  t.after(h.cleanup); await h.settle(); await h.click("查看全部 13 条");
+  assert.ok(h.find("td", "5,112.90")); assert.ok(h.find("button", "收起记录"));
+  a = { ...a, verifiedAt: a.verifiedAt + 20_000 }; b = { ...b, revision: "b2" };
+  h.replace([a, b]); await h.refresh();
+  assert.equal(h.calls.filter(c => c.path.includes("?recordsFor=")).length, 1);
+  assert.ok(h.find("button", "收起记录"));
+  a = { ...a, revision: "a2" }; h.replace([a, b]); await h.refresh();
+  assert.equal(h.calls.filter(c => c.path.includes("?recordsFor=")).length, 2);
+  assert.ok(h.find("td", "5,112.90"));
 });
 
 test("a late full-list response cannot cross brands or appear on a different verified snapshot", async t => {

@@ -1,10 +1,11 @@
+import { WithdrawalRetryAfterError } from "./withdrawal-fetch";
 import { readBrandWithdrawals, WithdrawalRegionRestrictedError } from "./withdrawal-source";
-import { claimWithdrawalSources, finishWithdrawalCheck, getWithdrawalSourceCoverage, type WithdrawalClaim } from "./withdrawal-store";
+import { claimWithdrawalSources, finishWithdrawalCheck, publishElapsedWithdrawalChanges, getWithdrawalSourceCoverage, type WithdrawalClaim } from "./withdrawal-store";
 
 const runtime = globalThis as typeof globalThis & { brandWithdrawalWorkerStarted?: boolean };
 const PARALLEL_SOURCES = 2;
 
-export function startWithdrawalWorker() {
+export function startWithdrawalWorker(onTick?: () => void) {
   if (runtime.brandWithdrawalWorkerStarted) return;
   runtime.brandWithdrawalWorkerStarted = true;
   try {
@@ -22,7 +23,8 @@ export function startWithdrawalWorker() {
       const records = await readBrandWithdrawals(claim.url);
       finishWithdrawalCheck(claim, records ?? "unsupported");
     } catch (error) {
-      try { finishWithdrawalCheck(claim, error instanceof WithdrawalRegionRestrictedError ? "region-restricted" : "failed"); }
+      try { finishWithdrawalCheck(claim, error instanceof WithdrawalRegionRestrictedError ? "region-restricted"
+        : error instanceof WithdrawalRetryAfterError ? { retryAfterAt: error.retryAfterAt } : "failed"); }
       catch { reportStoreError(); }
     } finally {
       active--;
@@ -31,8 +33,10 @@ export function startWithdrawalWorker() {
     }
   }
   function tick() {
-    if (active >= PARALLEL_SOURCES) return;
     try {
+      onTick?.();
+      publishElapsedWithdrawalChanges();
+      if (active >= PARALLEL_SOURCES) return;
       for (const claim of claimWithdrawalSources(PARALLEL_SOURCES - active)) {
         active++;
         void refresh(claim);

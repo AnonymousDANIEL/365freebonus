@@ -21,7 +21,9 @@ Each brand has a separate withdrawal source in the admin dashboard. The public l
 
 The homepage combines withdrawals from all brands. Select a brand name in the list to jump to its own withdrawals on the brand detail page. Each detail page reads only that brand’s records, including when its records fall outside the homepage list.
 
-The newest withdrawals detected across all brands appear at the top. New entries found together in one source keep the order shown by that source. Checking the same records again does not move them up. The admin dashboard uses this same order within the selected brand. Its preview and expanded list refresh while the page is visible.
+The newest withdrawals detected across all brands appear at the top. New entries found together in one source keep the order shown by that source. Checking the same records again does not move them up. The admin dashboard uses this same order within the selected brand. The administrator preview, expanded list and public pages subscribe to server-sent events while visible. A committed change tells the browser to read the current list. Unchanged checks and keep-alive messages leave it alone. Reconnecting catches up, and browsers without a working event stream temporarily use periodic reads.
+
+The configured external withdrawal widgets expose HTTP snapshots. The worker checks successful sources again after 10 seconds when records change, then uses 20 and 30 seconds on quiet checks, subject to available worker capacity. A restricted or failing source follows its retry policy. Notification delivery begins when the server detects the change. The admin panel shows connection status while a healthy source is running and indicates that the worker will retry if access fails.
 
 Both views show amounts with comma thousands separators and two decimal places, for example `MYR 1,200.50`. The database and API retain the precision provided by the source.
 

@@ -17,9 +17,8 @@ export function GET(request: Request) {
       return feed ? Response.json(feed, { headers: noStore })
         : Response.json({ error: "Brand not found" }, { status: 404, headers: noStore });
     }
-    return Response.json(getPublicWithdrawalFeed(), {
-      headers: { "Cache-Control": "public, max-age=0, s-maxage=15, must-revalidate" },
-    });
+    // A change notice is emitted after commit. Always read its fresh snapshot, even behind a CDN.
+    return Response.json(getPublicWithdrawalFeed(), { headers: noStore });
   } catch {
     return Response.json({ error: "Withdrawal feed temporarily unavailable" }, {
       status: 503, headers: noStore,

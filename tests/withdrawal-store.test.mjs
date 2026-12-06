@@ -10,7 +10,7 @@ import ts from "typescript";
 
 const fixture = mkdtempSync(path.join(tmpdir(), "withdrawal-store-"));
 writeFileSync(path.join(fixture, "package.json"), '{"type":"commonjs"}');
-for (const name of ["withdrawal-store", "withdrawal-parser", "withdrawal-worker", "withdrawal-fetch", "image-url", "sqlite"]) {
+for (const name of ["withdrawal-store", "withdrawal-events", "withdrawal-parser", "withdrawal-worker", "withdrawal-fetch", "image-url", "sqlite"]) {
   const file = readFileSync(new URL(`../app/lib/${name}.ts`, import.meta.url), "utf8");
   writeFileSync(path.join(fixture, name + ".js"), ts.transpileModule(file, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
@@ -173,12 +173,12 @@ test("source and brand changes are independent: reconfiguration rejects old work
   assert.equal(finish(db, queued, [row("verified", "60.00")], now + minute), true);
   const inspected = sources(now + minute)[0];
   assert.deepEqual([inspected.status, inspected.checkedAt, inspected.verifiedAt, inspected.nextCheckAt, inspected.recordCount],
-    ["ok", now + minute, now + minute, now + 2 * minute, 1]);
+    ["ok", now + minute, now + minute, now + minute + 10_000, 1]);
   assert.deepEqual(inspected.recentRecords, [expectedAdminRow(queued, row("verified", "60.00"))]);
   assert.equal(feed(db, now + minute).items[0].brandSlug, "a"); assert.doesNotMatch(JSON.stringify(feed(db, now + minute)), /publisher\.example/);
   db.exec("UPDATE brands SET link='https://changed-again.example/' WHERE id='A'");
   assert.equal(feed(db, now + minute).items[0].amount, "60.00");
-  assert.deepEqual(claim(db, now + 2 * minute - 1), []);
+  assert.deepEqual(claim(db, now + minute + 10_000 - 1), []);
   assert.throws(() => store.saveAdminWithdrawalSource("A", null, original, now + minute, db), { status: 409 });
   store.saveAdminWithdrawalSource("A", custom, original, now + minute, db); // idempotent retry
   const stale = claim(db, now + 2 * minute)[0];
@@ -349,8 +349,8 @@ test("separate workers share durable leases and recover the same snapshot after 
   const reopened = database(filename);
   try {
     assert.equal(feed(reopened).items[0].amount, "125.00");
-    assert.deepEqual(claim(reopened, now + minute - 1), []);
-    assert.equal(claim(reopened, now + minute).length, 1);
+    assert.deepEqual(claim(reopened, now + 9_999), []);
+    assert.equal(claim(reopened, now + 10_000).length, 1);
   } finally { reopened.close(); }
 });
 
@@ -385,6 +385,7 @@ test("one worker continues serving other brands when a source is slow or fails a
   db.exec("UPDATE brands SET link='https://a.example/RF363626975' WHERE id='A'");
   const originalClaim = store.claimWithdrawalSources, originalFinish = store.finishWithdrawalCheck;
   const originalCoverage = store.getWithdrawalSourceCoverage;
+  t.mock.method(store, "publishElapsedWithdrawalChanges", () => {});
   const coverage = t.mock.method(store, "getWithdrawalSourceCoverage", () => originalCoverage(now, db));
   const info = t.mock.method(console, "info", () => {});
   t.mock.method(store, "claimWithdrawalSources", n => originalClaim(n, now, db));
@@ -448,7 +449,7 @@ test("rollout invalidates inherited snapshots and leases but preserves manually 
     for (const id of ["Inherited", "InheritedLease", "Custom", "ExplicitSame", "ExplicitLease"]) add(old, id);
     old.prepare("UPDATE brands SET link=withdrawal_url WHERE id='InheritedLease'").run();
     old.prepare("UPDATE brands SET link=?,withdrawal_url=? WHERE id IN ('Inherited','ExplicitSame')").run(same, same);
-    for (const src of claim(old, now, 8)) {
+    for (let batch; (batch = claim(old, now, 8)).length;) for (const src of batch) {
       if (src.brandId === "InheritedLease") oldClaim = src;
       else if (src.brandId === "ExplicitLease") keptClaim = src;
       else finish(old, src, [row(src.brandId)], now);
@@ -520,7 +521,8 @@ test("full admin details return all retained withdrawals beyond the preview, sco
   assert.equal(finish(db, a, [...input, row("too-many", "723.45")]), true);
   assert.equal(finish(db, b, [row("private-other", "522.14")]), true);
   const details = store.getAdminWithdrawalRecords("A", now, db);
-  assert.deepEqual(details, { brandId:"A", verifiedAt:now, records:expected });
+  assert.match(details.revision,/^[a-f0-9]{64}$/);
+  assert.deepEqual(details, { brandId:"A", verifiedAt:now, records:expected, revision:store.listAdminWithdrawalSources(now,db).find(s=>s.brandId==="A").revision });
   assert.doesNotMatch(JSON.stringify(details), /private-source|private-other|522\.14|723\.45/);
   assert.deepEqual(store.listAdminWithdrawalSources(now, db)[0].recentRecords, expected.slice(0,10));
   const expired = store.getAdminWithdrawalRecords("A", now+24*60*minute+1, db);
@@ -565,7 +567,7 @@ test("startup shortens old regional retries without renewing leases or changing 
     assert.equal(after.restrictedSources, 3); assert.equal(after.lastAttemptAt, fresh);
     assert.equal(after.items[0].brandName, "healthy");
     const schedule = id => next.prepare("SELECT next_check_at FROM withdrawal_sources WHERE brand_id=?").get(id).next_check_at;
-    assert.equal(schedule("healthy"), now + minute);
+    assert.equal(schedule("healthy"), now + 10_000);
     assert.equal(schedule("unsupported"), now + 30 * minute);
     assert.equal(schedule("fresh"), fresh + minute);
     const active = next.prepare("SELECT lease,lease_until FROM withdrawal_sources WHERE brand_id='active'").get();
@@ -602,4 +604,40 @@ test('individual brand feeds read their full history beyond the homepage limit a
   assert.equal(scoped('older'), null);
   db.prepare("UPDATE brands SET publish_at=? WHERE id='B'").run(now + minute);
   assert.equal(scoped('b'), null);
+});
+
+test("committed content and health transitions notify once; quiet and reordered snapshots back off without events", t => {
+  const events = require(path.join(fixture, "withdrawal-events.js"));
+  const emitted = t.mock.method(events, "publishWithdrawalChange", () => {});
+  const db = database(); t.after(() => db.close()); add(db,"A");
+  const check = (at, result) => finish(db,claim(db,at)[0],result,at);
+  const due = () => store.listAdminWithdrawalSources(now,db)[0].nextCheckAt;
+  const items = [row("first"),row("second","25.00")];
+  check(now,items); assert.equal(due(),now+10_000); assert.equal(emitted.mock.callCount(),1);
+  const rev=store.getAdminWithdrawalRecords("A",now,db).revision;
+  check(now+10_000,items.slice().reverse()); assert.equal(due(),now+30_000); assert.equal(emitted.mock.callCount(),1);
+  assert.equal(store.listAdminWithdrawalSources(now+10_000,db)[0].revision,rev);
+  check(now+30_000,items); assert.equal(due(),now+60_000); assert.equal(emitted.mock.callCount(),1);
+  const revised = [{ ...items[0],game:"JILI" },items[1]];
+  check(now+60_000,revised); assert.equal(due(),now+70_000); assert.equal(emitted.mock.callCount(),2);
+  const bad = claim(db,now+70_000)[0]; assert.throws(() => finish(db,bad,[row("bad","NaN")],now+70_000));
+  assert.equal(emitted.mock.callCount(),2);
+  finish(db,bad,"failed",now+70_000); assert.equal(emitted.mock.callCount(),3);
+  check(now+130_000,"failed"); assert.equal(emitted.mock.callCount(),3);
+  check(now+250_000,revised); assert.equal(emitted.mock.callCount(),4);
+  store.publishElapsedWithdrawalChanges(now+430_001,db); assert.equal(emitted.mock.callCount(),5);
+  store.publishElapsedWithdrawalChanges(now+435_001,db); assert.equal(emitted.mock.callCount(),5);
+  store.publishElapsedWithdrawalChanges(now+24*60*minute+1,db); assert.equal(emitted.mock.callCount(),6);
+  assert.deepEqual(feed(db,now+24*60*minute+1).items,[]);
+  assert.ok(emitted.mock.calls.every(c=>c.arguments[0].brandSlug==="a"&&c.arguments[0].publicChanged&&c.arguments[0].adminChanged));
+});
+
+test("same-origin leases and provider Retry-After deadlines delay sibling sources without blocking other origins", t => {
+  const db=database(); t.after(()=>db.close());
+  add(db,"A",0,"https://shared.example/a"); add(db,"B",1,"https://shared.example/b"); add(db,"C",2);
+  const claimed=claim(db,now,4);assert.deepEqual(claimed.map(c=>c.brandId),["A","C"]);
+  assert.deepEqual(claim(db,now,4),[]);
+  finish(db,claimed[0],{retryAfterAt:now+7*minute}); finish(db,claimed[1],[row("unrelated")]);
+  assert.deepEqual(claim(db,now+6*minute,4).map(c=>c.brandId),["C"]);
+  assert.deepEqual(claim(db,now+7*minute,4).map(c=>c.brandId),["B"]);
 });

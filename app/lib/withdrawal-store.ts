@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { publishWithdrawalChange } from "./withdrawal-events";
 import { isSafeImageUrl } from "./image-url";
 import { getSqlite } from "./sqlite";
 import { normalizedWithdrawalGame } from "./withdrawal-parser";
@@ -8,6 +9,9 @@ import type { AdminWithdrawalSource, PublicWithdrawalFeed, WithdrawalRecord } fr
 
 const MINUTE = 60_000;
 const REGION_RETRY_MS = MINUTE;
+const ACTIVE_CHECK_MS = 10_000;
+const QUIET_CHECK_MS = 30_000;
+type Change = Parameters<typeof publishWithdrawalChange>[0];
 const RETENTION = 24 * 60 * MINUTE;
 const MAX_SOURCE_ROWS = 100;
 const ADMIN_PREVIEW_LIMIT = 10;
@@ -15,7 +19,7 @@ const initialized = new WeakSet<DatabaseSync>();
 const visible = "b.published=1 AND (b.publish_at IS NULL OR b.publish_at<=?)";
 const currentSource = "b.id=s.brand_id AND b.withdrawal_url=s.source_url";
 export type WithdrawalClaim = { brandId: string; url: string; lease: string };
-export type WithdrawalOutcome = WithdrawalRecord[] | "unsupported" | "region-restricted" | "failed";
+export type WithdrawalOutcome = WithdrawalRecord[] | "unsupported" | "region-restricted" | "failed" | { retryAfterAt: number };
 
 export class WithdrawalSettingsError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -52,6 +56,12 @@ function ensureSchema(db: DatabaseSync, now: number) {
       db.exec("ALTER TABLE withdrawal_sources ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0");
       db.exec("UPDATE withdrawal_sources SET last_checked_at=MAX(verified_at,region_restricted_at)");
     }
+    // The digest tracks visible content/status only. A source check timestamp alone never sends a notification.
+    for (const [name, definition] of [
+      ["state_digest", "TEXT NOT NULL DEFAULT ''"], ["observable_due_at", "INTEGER NOT NULL DEFAULT 0"],
+      ["quiet_checks", "INTEGER NOT NULL DEFAULT 0"], ["retry_after_at", "INTEGER NOT NULL DEFAULT 0"],
+    ]) if (!columns.some(column => column.name === name)) db.exec("ALTER TABLE withdrawal_sources ADD COLUMN " + name + " " + definition);
+    db.exec("CREATE INDEX IF NOT EXISTS withdrawal_observable_due ON withdrawal_sources(observable_due_at) WHERE observable_due_at>0");
     const recordColumns = new Set(db.prepare("PRAGMA table_info(withdrawal_records)").all().map(c => c.name));
     if (!recordColumns.has("game")) db.exec("ALTER TABLE withdrawal_records ADD COLUMN game TEXT");
     if (!recordColumns.has("last_seen_at")) {
@@ -121,12 +131,12 @@ const adminRecordList = `(SELECT json_group_array(json_object('id',id,'amount',a
 export function getAdminWithdrawalRecords(brandId: string, now = Date.now(), db = getSqlite()) {
   ensureSchema(db, now);
   const cutoff = now - RETENTION;
-  const row = db.prepare(`SELECT b.id AS brandId, NULLIF(s.verified_at,0) AS verifiedAt, ${adminRecordList} AS items
+  const row = db.prepare(`SELECT b.id AS brandId, NULLIF(s.verified_at,0) AS verifiedAt, s.state_digest AS revision, ${adminRecordList} AS items
     FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource}
     WHERE b.id=? AND ${visible}`).get(cutoff, cutoff, MAX_SOURCE_ROWS, brandId, now) as
-      { brandId: string; verifiedAt: number | null; items: string } | undefined;
+      { brandId: string; verifiedAt: number | null; revision: string | null; items: string } | undefined;
   if (!row) throw new WithdrawalSettingsError(404, "品牌不存在或尚未发布。");
-  return { brandId: row.brandId, verifiedAt: row.verifiedAt, records: JSON.parse(row.items) as AdminWithdrawalSource["recentRecords"] };
+  return { brandId: row.brandId, verifiedAt: row.verifiedAt, ...(row.revision ? { revision: row.revision } : {}), records: JSON.parse(row.items) as AdminWithdrawalSource["recentRecords"] };
 }
 
 export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): AdminWithdrawalSource[] {
@@ -135,19 +145,19 @@ export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): 
   const cutoff = now - RETENTION;
   const rows = db.prepare(`WITH sources AS (
       SELECT b.id AS brandId,b.name AS brandName,b.link AS brandUrl,b.withdrawal_url AS customUrl,b.sort_order,
-        NULLIF(s.verified_at,0) AS verifiedAt,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,
+        NULLIF(s.verified_at,0) AS verifiedAt,s.state_digest AS revision,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,
         NULLIF(s.last_checked_at,0) AS checkedAt,
         (SELECT COUNT(*) FROM withdrawal_records r WHERE ${adminRecordFilter}) AS recordCount,
         ${adminRecordList} AS preview
       FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource} WHERE ${visible}
-    ) SELECT brandId,brandName,brandUrl,customUrl,customUrl AS effectiveUrl,checkedAt,verifiedAt,recordCount,preview,
+    ) SELECT brandId,brandName,brandUrl,customUrl,customUrl AS effectiveUrl,checkedAt,verifiedAt,recordCount,preview,revision,
       CASE WHEN lease_until>? THEN NULL ELSE NULLIF(next_check_at,0) END AS nextCheckAt,
-      CASE WHEN customUrl IS NULL THEN 'unconfigured' WHEN lease_until>? THEN 'checking'
+      CASE WHEN customUrl IS NULL THEN 'unconfigured' WHEN lease_until>? AND checkedAt IS NULL THEN 'checking'
            WHEN region_restricted_at>0 THEN 'restricted' WHEN failures>0 THEN 'failed'
            WHEN verifiedAt IS NOT NULL THEN CASE WHEN recordCount>0 THEN 'ok' ELSE 'empty' END
            WHEN next_check_at>0 THEN 'unsupported' ELSE 'pending' END AS status
       FROM sources ORDER BY sort_order,brandName,brandId`).all(cutoff, cutoff, cutoff, cutoff, ADMIN_PREVIEW_LIMIT, now, now, now) as unknown as (Omit<AdminWithdrawalSource, "recentRecords"> & { preview: string })[];
-  return rows.map(({ preview, ...source }) => ({ ...source, recentRecords: JSON.parse(preview) }));
+  return rows.map(({ preview, revision, ...source }) => ({ ...source, ...(revision ? { revision } : {}), recentRecords: JSON.parse(preview) }));
 }
 
 /** Set the independent private withdrawal source without changing the directory's public visit link. */
@@ -156,26 +166,36 @@ export function saveAdminWithdrawalSource(brandId: string, url: string | null, e
   try { normalized = normalizeWithdrawalSourceUrl(url); }
   catch { throw new WithdrawalSettingsError(400, "请输入有效的公开 HTTPS 网页链接（限 2048 个字符）。"); }
   ensureSchema(db, now);
-  transaction(db, () => {
-    const brand = db.prepare(`SELECT b.withdrawal_url AS customUrl FROM brands b WHERE b.id=? AND ${visible}`)
-      .get(brandId, now) as { customUrl: string | null } | undefined;
+  const changed = transaction(db, () => {
+    const brand = db.prepare(`SELECT b.slug,b.withdrawal_url AS customUrl FROM brands b WHERE b.id=? AND ${visible}`)
+      .get(brandId, now) as { slug: string; customUrl: string | null } | undefined;
     if (!brand) throw new WithdrawalSettingsError(404, "品牌不存在或尚未发布。");
     if (brand.customUrl === normalized) return;
     if (brand.customUrl !== expectedUrl) throw new WithdrawalSettingsError(409, "来源链接已更改，请刷新后再保存。");
     db.prepare("UPDATE brands SET withdrawal_url=? WHERE id=?").run(normalized, brandId);
+    return { brandSlug: brand.slug, publicChanged: brand.customUrl !== null, adminChanged: true };
   });
+  if (changed) publishWithdrawalChange(changed);
 }
 
 /** A lease binds the public brand, exact configured link and this particular attempt. */
 export function claimWithdrawalSources(limit: number, now = Date.now(), db = getSqlite()): WithdrawalClaim[] {
   ensureSchema(db, now);
   return transaction(db, () => {
-    const rows = db.prepare(`SELECT b.id,b.withdrawal_url AS url FROM brands b
+    const host = (url: string) => { try { return new URL(url).hostname; } catch { return url; } };
+    const held = db.prepare("SELECT source_url FROM withdrawal_sources WHERE lease_until>? OR retry_after_at>?").all(now, now);
+    const busy = new Set(held.map(row => host(String(row.source_url))));
+    const rows: { id: string; url: string }[] = [];
+    const due = db.prepare(`SELECT b.id,b.withdrawal_url AS url FROM brands b
       LEFT JOIN withdrawal_sources s ON ${currentSource}
       WHERE ${visible} AND b.withdrawal_url IS NOT NULL AND lower(b.withdrawal_url) LIKE 'https://%'
         AND COALESCE(s.next_check_at,0)<=? AND COALESCE(s.lease_until,0)<=?
-      ORDER BY COALESCE(s.next_check_at,0),b.sort_order,b.id LIMIT ?`)
-      .all(now, now, now, limit) as { id: string; url: string }[];
+      ORDER BY COALESCE(s.next_check_at,0),b.sort_order,b.id`).iterate(now, now, now);
+    for (const row of due) {
+      if (rows.length >= limit) break;
+      const url = String(row.url), hostname = host(url);
+      if (!busy.has(hostname)) { rows.push({ id: String(row.id), url }); busy.add(hostname); }
+    }
     const reserve = db.prepare(`INSERT INTO withdrawal_sources(brand_id,source_url,lease,lease_until)
       VALUES(?,?,?,?) ON CONFLICT(brand_id) DO UPDATE SET lease=excluded.lease,lease_until=excluded.lease_until`);
     return rows.map(row => {
@@ -213,13 +233,54 @@ function validatedRows(claim: WithdrawalClaim, records: WithdrawalRecord[], now:
   return unique;
 }
 
+type SourceState = { brand_id: string; slug: string; verified_at: number; region_restricted_at: number;
+  failures: number; last_checked_at: number; quiet_checks: number; state_digest: string };
+
+function updateObservableState(db: DatabaseSync, brandId: string, now: number) {
+  const source = db.prepare(`SELECT s.brand_id,b.slug,s.verified_at,s.region_restricted_at,s.failures,s.last_checked_at,s.quiet_checks,s.state_digest
+    FROM withdrawal_sources s JOIN brands b ON ${currentSource} WHERE s.brand_id=? AND ${visible}`).get(brandId, now) as SourceState | undefined;
+  if (!source) return;
+  const cutoff = now - RETENTION;
+  const rows = source.verified_at > 0 && source.verified_at >= cutoff ? db.prepare(`SELECT id,amount,currency,game,occurred_at,
+    COALESCE(occurred_at,first_seen_at) AS ageAt FROM withdrawal_records WHERE brand_id=? AND COALESCE(occurred_at,first_seen_at)>=?
+    ORDER BY first_seen_at DESC,arrival_order DESC`).all(brandId, cutoff) : [];
+  const status = source.region_restricted_at ? "restricted" : source.failures ? "failed" : source.verified_at
+    ? rows.length ? "ok" : "empty" : source.last_checked_at ? "unsupported" : "pending";
+  const staleAt = source.verified_at + 3 * MINUTE + 1;
+  const stale = source.failures > 0 || (source.verified_at > 0 && now >= staleAt);
+  const digest = createHash("sha256").update(JSON.stringify([status, stale, rows])).digest("hex");
+  const changed = source.state_digest !== digest;
+  const deadlines = rows.map(row => Number(row.ageAt) + RETENTION + 1);
+  if (rows.length) deadlines.push(source.verified_at + RETENTION + 1);
+  if (source.verified_at && !stale) deadlines.push(staleAt);
+  db.prepare("UPDATE withdrawal_sources SET state_digest=?,observable_due_at=? WHERE brand_id=?")
+    .run(digest, deadlines.length ? Math.min(...deadlines) : 0, brandId);
+  return { changed, source };
+}
+
+// Local deadlines can expire while an upstream is slow or in backoff. Do not leave an old record on an open page.
+export function publishElapsedWithdrawalChanges(now = Date.now(), db = getSqlite()) {
+  ensureSchema(db, now);
+  const due = db.prepare("SELECT brand_id FROM withdrawal_sources WHERE observable_due_at>0 AND observable_due_at<=? ORDER BY observable_due_at LIMIT 64");
+  if (!due.get(now)) return;
+  const changes = transaction(db, () => {
+    const notifications: Change[] = [];
+    for (const { brand_id } of due.all(now)) {
+      const result = updateObservableState(db, String(brand_id), now);
+      if (result?.changed) notifications.push({ brandSlug: result.source.slug, publicChanged: true, adminChanged: true });
+    }
+    return notifications;
+  });
+  for (const change of changes) publishWithdrawalChange(change);
+}
+
 export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: WithdrawalOutcome, now = Date.now(), db = getSqlite()) {
   ensureSchema(db, now);
-  return transaction(db, () => {
+  const result = transaction(db, () => {
     const source = db.prepare(`SELECT s.failures FROM withdrawal_sources s JOIN brands b ON ${currentSource}
       WHERE s.brand_id=? AND s.source_url=? AND s.lease=? AND s.lease_until>? AND ${visible}`)
       .get(claim.brandId, claim.url, claim.lease, now, now) as { failures: number } | undefined;
-    if (!source) return false;
+    if (!source) return null;
     if (Array.isArray(outcome)) {
       const records = validatedRows(claim, outcome, now);
       if (!records.size) {
@@ -283,13 +344,22 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
       db.prepare("UPDATE withdrawal_sources SET last_checked_at=?,next_check_at=?,region_restricted_at=?,verified_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
         .run(now, now + (restricted ? REGION_RETRY_MS : 30 * MINUTE), restricted ? now : 0, claim.brandId);
     } else {
+      const retryAfter = typeof outcome === 'object' && Number.isSafeInteger(outcome.retryAfterAt) ? Math.max(0, outcome.retryAfterAt) : 0;
       const failures = Math.min(10, source.failures + 1);
       const retryMinutes = Math.min(15, 2 ** (failures - 1));
-      db.prepare("UPDATE withdrawal_sources SET last_checked_at=?,next_check_at=?,failures=?,region_restricted_at=0,lease='',lease_until=0 WHERE brand_id=?")
-        .run(now, now + retryMinutes * MINUTE, failures, claim.brandId);
+      db.prepare("UPDATE withdrawal_sources SET last_checked_at=?,next_check_at=?,retry_after_at=?,failures=?,region_restricted_at=0,lease='',lease_until=0 WHERE brand_id=?")
+        .run(now, Math.max(retryAfter, now + retryMinutes * MINUTE), retryAfter, failures, claim.brandId);
     }
-    return true;
+    const observed = updateObservableState(db, claim.brandId, now)!;
+    if (Array.isArray(outcome)) {
+      const quiet = observed.changed ? 0 : Math.min(2, observed.source.quiet_checks + 1);
+      const delay = Math.min(QUIET_CHECK_MS, ACTIVE_CHECK_MS * (quiet + 1));
+      db.prepare("UPDATE withdrawal_sources SET quiet_checks=?,next_check_at=?,retry_after_at=0 WHERE brand_id=?").run(quiet, now + delay, claim.brandId);
+    }
+    return observed;
   });
+  if (result?.changed) publishWithdrawalChange({ brandSlug: result.source.slug, publicChanged: true, adminChanged: true });
+  return result !== null;
 }
 
 /** Reads local snapshots only. The brand filter is applied before aggregation and before the row limit. */

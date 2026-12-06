@@ -2,15 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Check, ChevronRight, CircleAlert, Clock3, Database, Link2, LoaderCircle, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { subscribeWithdrawalChanges, type WithdrawalLiveState } from "../lib/withdrawal-live-client";
 import { formatWithdrawalAmount } from "../lib/withdrawal-format";
 import type { AdminWithdrawalSource } from "../lib/withdrawal-types";
 import "./withdrawal-sources-admin.css";
 
-type AdminRequest = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
+type AdminRequest = <T>(path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<T>;
 type Result = { sources: AdminWithdrawalSource[] };
 type Records = AdminWithdrawalSource["recentRecords"];
-type FullResult = { brandId: string; verifiedAt: number | null; records: Records };
-type Expanded = { key: string; state: "loading" } | { key: string; state: "ready"; records: Records } | { key: string; state: "error"; feedback: Feedback };
+type FullResult = { brandId: string; revision?: string; verifiedAt: number | null; records: Records };
+type Expanded = { key: string; state: "loading"; records?: Records } | { key: string; state: "ready"; records: Records } | { key: string; state: "error"; feedback: Feedback };
 type Feedback = { message: string; error?: boolean; expired?: boolean };
 type Draft = { brandId: string; value: string; expectedUrl: string | null };
 const api = "/api/admin/withdrawal-sources";
@@ -21,7 +22,7 @@ const labels = {
 const hints = {
   unconfigured: "先保存此品牌的提款来源网址，后台才会开始检查。",
   pending: "来源已保存，正在等待后台第一次检查。", checking: "后台正在读取提款来源。",
-  ok: "已从该来源识别出提款记录。", empty: "已读取来源的提款列表，目前没有记录。",
+  ok: "已从该来源识别出提款记录。后台检测到变化时会通知此页。", empty: "已读取来源的提款列表，目前没有记录。",
   unsupported: "此网址没有可识别的公开提款列表。请核对网址是否指向展示提款的页面或数据接口。",
   restricted: "来源网站限制了服务器所在地区的访问。后台每 1 分钟自动重试。可向品牌方申请开放访问，或填写其提供的官方数据网址。",
   failed: "这次未能完成读取，后台将自动重试。",
@@ -35,7 +36,7 @@ const dateFormat = new Intl.DateTimeFormat("zh-CN", {
 
 function expandableSnapshot(source: AdminWithdrawalSource | undefined) {
   return source?.customUrl && source.recentRecords?.length && source.recordCount > source.recentRecords.length
-    ? JSON.stringify([source.brandId, source.customUrl, source.verifiedAt, source.recordCount]) : "";
+    ? JSON.stringify([source.brandId, source.customUrl, source.revision ?? source.verifiedAt, source.recordCount]) : "";
 }
 
 function requestFailure(error: unknown): Feedback {
@@ -52,6 +53,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [readError, setReadError] = useState<Feedback | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [liveState, setLiveState] = useState<WithdrawalLiveState>("connecting");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [expanded, setExpanded] = useState<Expanded | null>(null);
@@ -59,6 +61,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   const openList = useRef<{ brandId: string; url: string | null; key: string } | null>(null);
   const generation = useRef(0);
   const savingRef = useRef(false);
+  const refreshAfterSave = useRef(false);
   const source = sources?.find(row => row.brandId === selectedId) ?? sources?.[0];
   const edit = source ? drafts[source.brandId] : undefined;
   const term = query.trim().toLowerCase();
@@ -69,7 +72,8 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   const recent = source?.customUrl ? source.recentRecords ?? [] : [];
   const snapshot = expandableSnapshot(source);
   const full = snapshot && expanded?.key === snapshot ? expanded : null;
-  const displayed = full?.state === "ready" ? full.records : recent;
+  const fullRows = full && "records" in full ? full.records : undefined;
+  const displayed = fullRows ?? recent;
   const collapse = useCallback(() => { recordRequest.current++; openList.current = null; setExpanded(null); }, []);
   const formatDate = (value: number | null | undefined) => value ? dateFormat.format(value) : "—";
   const discardDraft = (id: string) => setDrafts(old => { const next = { ...old }; delete next[id]; return next; });
@@ -77,14 +81,15 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   const conflict = Boolean(edit && edit.expectedUrl !== source?.customUrl);
   const notice = readError ?? feedback;
 
-  const loadRecords = useCallback(async (source: AdminWithdrawalSource, snapshot: string) => {
+  const loadRecords = useCallback(async (source: AdminWithdrawalSource, snapshot: string, keepExpanded = false) => {
     openList.current = { brandId: source.brandId, url: source.customUrl, key: snapshot };
     const id = ++recordRequest.current;
-    setExpanded({ key: snapshot, state: "loading" });
+    setExpanded(old => ({ key: snapshot, state: "loading",
+      records: keepExpanded && old && "records" in old ? old.records : undefined }));
     try {
       const data = await request<FullResult>(api + "?recordsFor=" + encodeURIComponent(source.brandId));
       if (id !== recordRequest.current) return;
-      if (data.brandId !== source.brandId || data.verifiedAt !== source.verifiedAt || data.records.length !== source.recordCount
+      if (data.brandId !== source.brandId || (source.revision ? data.revision !== source.revision : data.verifiedAt !== source.verifiedAt) || data.records.length !== source.recordCount
         || source.recentRecords.some((row, i) => row.id !== data.records[i]?.id || row.amount !== data.records[i]?.amount
           || row.currency !== data.records[i]?.currency || (row.game ?? null) !== (data.records[i]?.game ?? null))) {
         setExpanded({ key: snapshot, state: "error", feedback: { message: "提款记录已更新，请刷新状态后重新查看。" } });
@@ -96,33 +101,37 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
     }
   }, [request]);
 
-  const refresh = useCallback(async () => {
-    if (savingRef.current) return;
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    if (savingRef.current) { refreshAfterSave.current = true; return; }
     const current = ++generation.current;
     setRefreshing(true);
     try {
-      const data = await request<Result>(api);
-      if (generation.current === current) {
+      const data = await request<Result>(api, "GET", undefined, signal);
+      if (generation.current === current && !signal?.aborted) {
         setSources(data.sources); setReadError(null);
         const opened = openList.current;
         if (opened) {
           const updated = data.sources.find(row => row.brandId === opened.brandId && row.customUrl === opened.url);
           const nextKey = expandableSnapshot(updated);
           if (!updated || !nextKey) collapse();
-          else if (nextKey !== opened.key) void loadRecords(updated, nextKey);
+          else if (nextKey !== opened.key) void loadRecords(updated, nextKey, true);
         }
       }
     } catch (error) {
-      if (generation.current === current) setReadError(requestFailure(error));
+      if (generation.current === current && !signal?.aborted) {
+        const failure = requestFailure(error);
+        setReadError(failure);
+        if (failure.expired) { setSources([]); collapse(); return; }
+      }
+      if (signal) throw error;
     } finally {
       if (generation.current === current) setRefreshing(false);
     }
   }, [request, collapse, loadRecords]);
 
   useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 30_000);
-    return () => { window.clearInterval(timer); generation.current++; recordRequest.current++; };
+    const unsubscribe = subscribeWithdrawalChanges(api + "/events", refresh, setLiveState);
+    return () => { generation.current++; recordRequest.current++; unsubscribe(); };
   }, [refresh]);
 
   async function save(nextUrl: string | null) {
@@ -149,7 +158,10 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
         }
       }
     } finally {
-      if (generation.current === current) { savingRef.current = false; setSaving(false); }
+      if (generation.current === current) {
+        savingRef.current = false; setSaving(false);
+        if (refreshAfterSave.current) { refreshAfterSave.current = false; void refresh(); }
+      }
     }
   }
 
@@ -231,22 +243,24 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
           </header>
           <div className="wd-report">
             <dl className="wd-dates">
-              <div><dt><Clock3 size={14} aria-hidden="true" />最近检查（MYT）</dt><dd>{formatDate(source.checkedAt)}</dd></div>
-              <div><dt>下次计划检查（MYT）</dt><dd>{source.nextCheckAt ? formatDate(source.nextCheckAt) : status === "unconfigured" ? "未排期" : "等待排期"}</dd></div>
+              <div><dt><Clock3 size={14} aria-hidden="true" />上次同步时的来源检查（MYT）</dt><dd>{formatDate(source.checkedAt)}</dd></div>
+              <div><dt>列表更新</dt><dd>{status === "unconfigured" ? "未设置来源" : liveState === "live" ? "检测到变化即更新"
+                : liveState === "connecting" ? "正在连接实时通知…" : liveState === "fallback" ? "兼容模式 · 自动检查变化" : "正在重连 · 暂用定时检查"}</dd></div>
+              {isAttention(status) && <div><dt>来源重试</dt><dd>后台自动重试</dd></div>}
             </dl>
             <div className={`wd-result-note${isAttention(status) ? " wd-result-warn" : ""}`}>
               {isAttention(status) ? <CircleAlert size={17} aria-hidden="true" /> : <Activity size={17} aria-hidden="true" />}
               <p>{hints[status]}</p>
             </div>
             {recent.length > 0 && <>
-              <div className="wd-records-meta"><span>{full?.state === "ready" ? "全部" : "最近"} {displayed.length} 条</span><span>上次成功读取（MYT） {formatDate(source.verifiedAt)}</span></div>
+              <div className="wd-records-meta"><span>{fullRows ? "全部" : "最近"} {displayed.length} 条</span><span>上次同步时的成功读取（MYT） {formatDate(source.verifiedAt)}</span></div>
               <table className="wd-records"><thead><tr><th scope="col">提款金额</th><th scope="col">游戏</th></tr></thead>
                 <tbody>{displayed.map(row => <tr key={row.id}><td><span>{row.currency}</span> {formatWithdrawalAmount(row.amount)}</td><td>{row.game || "—"}</td></tr>)}</tbody>
               </table>
               {snapshot && <div className="wd-form-actions">
-                <button type="button" className="cms-secondary" aria-expanded={full?.state === "ready"}
-                  disabled={full?.state === "loading"} onClick={full?.state === "ready" ? collapse : () => void loadRecords(source, snapshot).then(result => { if (result === "changed") void refresh(); })}>
-                  {full?.state === "ready" ? "收起记录" : full?.state === "loading" ? "正在读取全部记录…" : `查看全部 ${source.recordCount} 条`}
+                <button type="button" className="cms-secondary" aria-expanded={!!fullRows}
+                  disabled={full?.state === "loading" && !fullRows} onClick={fullRows ? collapse : () => void loadRecords(source, snapshot).then(result => { if (result === "changed") void refresh(); })}>
+                  {fullRows ? "收起记录" : full?.state === "loading" ? "正在读取全部记录…" : `查看全部 ${source.recordCount} 条`}
                 </button>
                 {full?.state === "error" && <p className="wd-records-meta" role="alert">{full.feedback.message}
                   {full.feedback.expired && <a className="cms-reauth" href={signInPath} target="_top">重新登入 ↗</a>}
