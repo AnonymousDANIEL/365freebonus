@@ -118,7 +118,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
           <div><dt>提款记录</dt><dd>{source.status === "restricted" ? "未能读取" : source.recordCount + " 条"}</dd></div>
           <div><dt>最近检查（MYT）</dt><dd>{source.checkedAt === null ? "尚未检查" : dateFormat.format(source.checkedAt)}</dd></div>
         </dl>
-        {source.status === "restricted" && <p>品牌网站限制了服务器所在地区的访问。这次未能读取提款列表。请向品牌方索取允许本服务器读取的官方提款数据网址，或请品牌方开放访问。</p>}
+        {source.status === "restricted" && <p>品牌网站限制了服务器所在地区的访问。这次未能读取提款列表。后台每 1 分钟自动重试，无需刷新网页。请向品牌方索取允许本服务器读取的官方提款数据网址，或请品牌方开放访问。</p>}
         <label>自定义提款来源网址
           <input type="url" inputMode="url" maxLength={2048} autoComplete="off" spellCheck={false} disabled={saving}
             value={url} placeholder="https://…" onChange={event => {

@@ -89,6 +89,7 @@ test("the admin distinguishes a regional block from a confirmed empty public lis
   const row = brand("one"), h = harness([{ ...row, status: "restricted" }]);
   t.after(h.cleanup); await h.settle();
   assert.ok(h.find("p", "这次未能读取提款列表"));
+  assert.ok(h.find("p", "每 1 分钟自动重试"));
   assert.ok(h.find("dd", "未能读取"));
   h.replace([{ ...row, status: "empty" }]); await h.refresh();
   assert.ok(h.find("dd", "来源暂无提款记录"));

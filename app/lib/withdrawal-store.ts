@@ -6,6 +6,7 @@ import { publicWithdrawalUrl } from "./withdrawal-fetch";
 import type { AdminWithdrawalSource, PublicWithdrawalFeed, WithdrawalRecord } from "./withdrawal-types";
 
 const MINUTE = 60_000;
+const REGION_RETRY_MS = MINUTE;
 const RETENTION = 24 * 60 * MINUTE;
 const MAX_SOURCE_ROWS = 100;
 const initialized = new WeakSet<DatabaseSync>();
@@ -82,6 +83,9 @@ function ensureSchema(db: DatabaseSync, now: number) {
           OR OLD.published<>NEW.published OR OLD.publish_at IS NOT NEW.publish_at
         BEGIN DELETE FROM withdrawal_sources WHERE brand_id=OLD.id; END;`);
     }
+    // Shorten already queued regional retries without replacing claims or changing the last check.
+    db.prepare(`UPDATE withdrawal_sources SET next_check_at=region_restricted_at+?
+      WHERE region_restricted_at>0 AND next_check_at>region_restricted_at+?`).run(REGION_RETRY_MS, REGION_RETRY_MS);
   });
   initialized.add(db);
 }
@@ -201,10 +205,11 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
       db.prepare("UPDATE withdrawal_sources SET verified_at=?,last_checked_at=?,next_check_at=?,region_restricted_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
         .run(now, now, now + MINUTE, claim.brandId);
     } else if (outcome === "unsupported" || outcome === "region-restricted") {
+      const restricted = outcome === "region-restricted";
       // A hidden or restricted widget revokes the previous public snapshot immediately.
       db.prepare("DELETE FROM withdrawal_records WHERE brand_id=?").run(claim.brandId);
       db.prepare("UPDATE withdrawal_sources SET last_checked_at=?,next_check_at=?,region_restricted_at=?,verified_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
-        .run(now, now + 30 * MINUTE, outcome === "region-restricted" ? now : 0, claim.brandId);
+        .run(now, now + (restricted ? REGION_RETRY_MS : 30 * MINUTE), restricted ? now : 0, claim.brandId);
     } else {
       const failures = Math.min(10, source.failures + 1);
       const retryMinutes = Math.min(15, 2 ** (failures - 1));

@@ -66,8 +66,8 @@ test("failures retain last valid amounts and mark them stale; successful empty f
   assert.equal(result.items[0].stale, true); assert.equal(result.stale, true);
   finish(db, claim(db, now + 2 * minute)[0], "unsupported", now + 2 * minute);
   assert.deepEqual(feed(db, now + 2 * minute), { items: [], checkedAt: null, stale: false });
-  assert.deepEqual(claim(db, now + 10 * minute), []);
   const due = now + 32 * minute;
+  assert.deepEqual(claim(db, due - 1), []);
   finish(db, claim(db, due)[0], [], due);
   result = feed(db, due); assert.deepEqual(result, { items: [], checkedAt: due, stale: false });
   finish(db, claim(db, due + minute)[0], "failed", due + minute);
@@ -84,10 +84,16 @@ test("explicit regional blocks remove previous withdrawals, expose only their co
   assert.deepEqual(feed(db, blockTime), { items: [], checkedAt: null, stale: false, restrictedSources: 2, lastAttemptAt: blockTime });
   db.exec("UPDATE brands SET published=0 WHERE id='B'");
   assert.equal(feed(db, blockTime).restrictedSources, 1);
-  const later = blockTime + 30 * minute;
-  for (const pending of claim(db, later, 3)) {
-    finish(db, pending, pending.brandId === "A" ? [row("2")] : "unsupported", later);
-  }
+  const retry = blockTime + minute;
+  assert.deepEqual(claim(db, retry - 1, 3), []);
+  const retryClaims = claim(db, retry, 3);
+  assert.deepEqual(retryClaims.map(r => r.brandId), ["A"]);
+  finish(db, retryClaims[0], "region-restricted", retry);
+  const later = retry + minute;
+  assert.deepEqual(claim(db, later - 1, 3), []);
+  const recovered = claim(db, later, 3);
+  assert.deepEqual(recovered.map(r => r.brandId), ["A"]);
+  finish(db, recovered[0], [row("2")], later);
   const restored = feed(db, later);
   assert.equal(restored.items[0].brandName, "A"); assert.equal(restored.checkedAt, later);
   assert.equal("restrictedSources" in restored, false); assert.equal("lastAttemptAt" in restored, false);
@@ -112,7 +118,8 @@ test("schema upgrade promptly retries unverified sources once, preserving active
   } finally { db.close(); }
   const reopened = database(filename);
   try {
-    assert.deepEqual(claim(reopened, now + minute, 3), []);
+    assert.deepEqual(claim(reopened, now + minute - 1, 3), []);
+    assert.deepEqual(claim(reopened, now + minute, 3).map(r => r.brandId), ["A"]);
     assert.equal(feed(reopened, now + minute).restrictedSources, 1);
     assert.equal(feed(reopened, now + minute).lastAttemptAt, now);
   } finally { reopened.close(); }
@@ -340,4 +347,39 @@ test("rollout immediately rechecks old RF snapshots once and preserves unrelated
   try {
     assert.deepEqual(claim(again), []); assert.equal(feed(again).restrictedSources, 1);
   } finally { again.close(); }
+});
+
+test("startup shortens old regional retries without renewing leases or changing unrelated checks", () => {
+  const filename = path.join(fixture, "restricted-minute-retry.sqlite");
+  const before = database(filename), rollout = now + 10 * minute;
+  const fresh = rollout - 10_000, heldUntil = rollout + 2 * minute;
+  try {
+    for (const id of ["overdue", "fresh", "active", "unsupported", "healthy"]) add(before, id);
+    for (const source of claim(before, now, 5)) {
+      finish(before, source, source.brandId === "healthy" ? [row("published")] :
+        source.brandId === "unsupported" ? "unsupported" : "region-restricted", now);
+    }
+    // The old release stored a thirty-minute wait after each regional denial.
+    const legacy = before.prepare(`UPDATE withdrawal_sources SET last_checked_at=?,region_restricted_at=?,next_check_at=?,
+      lease=?,lease_until=? WHERE brand_id=?`);
+    legacy.run(now, now, now + 30 * minute, "", 0, "overdue");
+    legacy.run(fresh, fresh, fresh + 30 * minute, "", 0, "fresh");
+    legacy.run(now, now, now + 30 * minute, "existing-lease", heldUntil, "active");
+    assert.equal(feed(before).items[0].brandName, "healthy");
+  } finally { before.close(); }
+  const next = database(filename);
+  try {
+    const after = feed(next, rollout);
+    assert.equal(after.restrictedSources, 3); assert.equal(after.lastAttemptAt, fresh);
+    assert.equal(after.items[0].brandName, "healthy");
+    const schedule = id => next.prepare("SELECT next_check_at FROM withdrawal_sources WHERE brand_id=?").get(id).next_check_at;
+    assert.equal(schedule("healthy"), now + minute);
+    assert.equal(schedule("unsupported"), now + 30 * minute);
+    assert.equal(schedule("fresh"), fresh + minute);
+    const active = next.prepare("SELECT lease,lease_until FROM withdrawal_sources WHERE brand_id='active'").get();
+    assert.deepEqual({ ...active }, { lease: "existing-lease", lease_until: heldUntil });
+    assert.deepEqual(claim(next, rollout, 5).map(s => s.brandId).sort(), ["healthy", "overdue"]);
+    assert.deepEqual(claim(next, fresh + minute - 1, 5), []);
+    assert.deepEqual(claim(next, fresh + minute, 5).map(s => s.brandId), ["fresh"]);
+  } finally { next.close(); }
 });
