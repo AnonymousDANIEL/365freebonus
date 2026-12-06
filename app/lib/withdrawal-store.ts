@@ -245,9 +245,21 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
           let target = id;
           if (r.legacyKey && r.game && !known.has(id)) {
             const oldId = scopedId(claim, r.legacyKey);
-            if (known.has(oldId) && !records.has(oldId)) {
-              if (known.get(oldId) === r.game || (known.get(oldId) === null && siblings.get(r.legacyKey) === 1)) target = oldId;
-              else if (known.get(oldId) === null) forget.run(claim.brandId, oldId); // obsolete ambiguous summary
+            const previousGame = known.get(oldId);
+            if (previousGame === r.game) target = oldId;
+            else if (previousGame === null && !records.has(oldId)) {
+              if (siblings.get(r.legacyKey) === 1) target = oldId;
+              else forget.run(claim.brandId, oldId); // obsolete ambiguous summary
+            }
+          } else if (!r.game) {
+            // A legacy value-based ID can already belong to a labelled row. A coexisting
+            // unlabelled row with the same values must retain its own identity and display no label.
+            const valueKey = createHash("sha256").update(JSON.stringify([
+              "public-withdrawal", "values", r.currency, r.amount, r.occurredAt,
+            ])).digest("hex");
+            if (r.key === valueKey) {
+              const anonymousId = scopedId(claim, "unlabelled:" + valueKey);
+              if (known.get(id) || known.has(anonymousId)) target = anonymousId;
             }
           }
           // The first row of a new source batch is its newest. Rechecking never changes its discovery order.

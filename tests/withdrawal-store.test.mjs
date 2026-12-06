@@ -266,7 +266,8 @@ test("old source snapshots migrate in place; game enrichment preserves first obs
   const filename = path.join(fixture,"game-upgrade.sqlite");
   const old = database(filename);
   const opaque = text => createHash("sha256").update(text).digest("hex");
-  const past = opaque("legacy-value-id"), amb = opaque("legacy-ambiguous-id");
+  const valueKey = amount => opaque(JSON.stringify(["public-withdrawal","values","MYR",amount,null]));
+  const past = valueKey("125.00"), amb = valueKey("10.00");
   let before;
   try {
     add(old,"A");
@@ -294,6 +295,13 @@ test("old source snapshots migrate in place; game enrichment preserves first obs
     finish(db,claim(db,now+3*minute)[0],[{...matched,key:opaque("past+ACEWIN"),game:"ACEWIN"}],now+3*minute);
     const after = feed(db,now+3*minute).items; assert.equal(after[0].game,"ACEWIN");
     assert.deepEqual(after.slice(1).map(r=>r.id),stable);
+    const unlabelled = row(past);
+    finish(db,claim(db,now+4*minute)[0],[unlabelled,matched],now+4*minute);
+    const mixed=feed(db,now+4*minute).items;
+    assert.deepEqual(mixed.map(r=>r.game),[null,"ACEWIN","TWOJ2","META2","JILI","918KISS"]);
+    assert.equal(mixed.filter(r=>r.game==="JILI")[0].id,before[0]);
+    finish(db,claim(db,now+5*minute)[0],[matched,unlabelled],now+5*minute);
+    assert.deepEqual(feed(db,now+5*minute).items.map(r=>r.id),mixed.map(r=>r.id));
   } finally {db.close();}
 });
 
