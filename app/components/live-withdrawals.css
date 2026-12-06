@@ -20,15 +20,15 @@
 .public-site .withdrawal-table thead th:last-child, .public-site .withdrawal-table .withdrawal-amount { text-align: right; }
 .public-site .withdrawal-table .withdrawal-amount { color: #44314e; font-size: 1rem; font-weight: 650; }
 .public-site .withdrawal-amount span { font-weight: 500; font-size: .82em; }
-.public-site .withdrawal-mobile-time { display: none; }
+.public-site .withdrawal-mobile-game { display: none; }
 .public-site .withdrawal-stale { font-size: .76rem; }
 .public-site .withdrawal-empty { margin: 0; padding: 1.35rem clamp(1.1rem, 3vw, 2rem); color: #67586e; font-size: .94rem; }
 .public-site .withdrawal-more { display: block; width: 100%; padding: .92rem; background: transparent; color: #654d71; border: 0; border-top: 1px solid #e5dce9; font: inherit; font-size: .9rem; font-weight: 600; cursor: pointer; }
 .public-site .withdrawal-more:hover, .public-site .withdrawal-more:focus-visible { background: #efe8f3; }
 .public-site .withdrawal-more:focus-visible { outline: 2px solid #805c91; outline-offset: -3px; }
 @media (max-width: 620px) {
-  .public-site .withdrawal-time { display: none; }
-  .public-site .withdrawal-mobile-time { display: block; font-size: .74rem; color: #67586e; font-weight: 400; }
+  .public-site .withdrawal-game { display: none; }
+  .public-site .withdrawal-mobile-game { display: block; font-size: .74rem; color: #67586e; font-weight: 400; }
   .public-site .withdrawal-table thead th:first-child { width: 64%; }
   .public-site .withdrawal-table thead th:last-child { width: 36%; }
   .public-site .withdrawal-company { gap: .55rem; }

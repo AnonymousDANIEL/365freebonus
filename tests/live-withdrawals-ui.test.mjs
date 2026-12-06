@@ -29,24 +29,31 @@ function load(react = React, globals = {}) {
 }
 const checkedAt = Date.UTC(2026, 11, 5, 8, 47);
 const item = { id: 'test-row', brandSlug: 'test-brand', brandName: 'Fixture Brand', logoUrl: '/api/images/0123456789abcdef0123456789abcdef.gif',
-  amount: '138.40', currency: 'MYR', occurredAt: Date.UTC(2026, 11, 5, 7, 12), checkedAt, stale: false };
+  amount: '138.40', currency: 'MYR', game: 'JILI', occurredAt: Date.UTC(2026, 11, 5, 7, 12), checkedAt, stale: false };
 const initialFeed = { items: [item], checkedAt, stale: false };
 const component = load();
 function render(feed, lang = 'EN') { return renderToStaticMarkup(React.createElement(component, { initialFeed: feed, lang })); }
 
-test('server renders attributed amount, source time in MYT, and original animated logo', () => {
+test('server renders the source game, amount and original animated logo', () => {
   const html = render(initialFeed);
   assert.match(html, /<h2[^>]*>Live withdrawals<\/h2>/);
   assert.match(html, /Fixture Brand/);
   assert.match(html, /<span>MYR <\/span>138\.40/);
   assert.match(html, /src="\/api\/images\/0123456789abcdef0123456789abcdef\.gif"/);
-  assert.match(html, /07:12:00.000Z">[^<]*15:12/);
-  assert.doesNotMatch(html, /08:47:00.000Z/);
+  for (const [lang, label] of [['EN', 'Game'], ['BM', 'Permainan'], ['中文', '游戏']]) {
+    const localized = render(initialFeed, lang);
+    assert.ok(localized.includes(`<th scope="col" class="withdrawal-game">${label}</th>`));
+    assert.ok(localized.includes(`<small class="withdrawal-mobile-game">${label} · JILI</small>`));
+    assert.ok(localized.includes('<td class="withdrawal-game">JILI</td>'));
+    assert.doesNotMatch(localized, /<time|Reported time|Time not published|MYT|Masa dilaporkan|来源公布时间/i);
+  }
 });
 
-test('missing payout time, unsafe artwork, delayed sources and empty status are handled separately', () => {
-  const html = render({ ...initialFeed, items: [{ ...item, stale: true, logoUrl: 'javascript:alert(1)', occurredAt: null }], stale: true });
-  assert.match(html, /Time not published/);
+test('missing game labels, unsafe artwork, delayed sources and empty status are handled separately', () => {
+  const html = render({ ...initialFeed, items: [{ ...item, stale: true, logoUrl: 'javascript:alert(1)', game: null, occurredAt: null }], stale: true });
+  assert.match(html, /<td class="withdrawal-game">—<\/td>/);
+  assert.match(html, /<small class="withdrawal-mobile-game">Game · —<\/small>/);
+  assert.doesNotMatch(html, /Time not published/);
   assert.match(html, /Updates delayed/);
   assert.match(html, /<small class="withdrawal-stale">[^<]*Last checked <time dateTime="2026-12-05T08:47:00.000Z"/);
   assert.match(html, /class="withdrawal-logo" aria-hidden="true">F<\/span>/);
@@ -77,6 +84,17 @@ test('the public header omits the explanation, check times and regional limits i
   }
 });
 
+test('source games keep API arrival order across brands even when amounts and reported times differ', () => {
+  const items = [
+    { ...item, id: 'new', brandName: 'Zeta', game: 'META2', amount: '1.00', occurredAt: null },
+    { ...item, id: 'older', brandName: 'Alpha', game: 'ACEWIN', amount: '3000.01', occurredAt: checkedAt },
+    { ...item, id: 'oldest', brandName: 'Zeta', game: 'TWOJ2', amount: '99.00', occurredAt: checkedAt + 1000 },
+  ];
+  const html = render({ ...initialFeed, items });
+  assert.deepEqual([...html.matchAll(/<td class="withdrawal-game">([^<]*)<\/td>/g)].map(match => match[1]),
+    ['META2', 'ACEWIN', 'TWOJ2']);
+});
+
 test('first render limits rows on a long feed', () => {
   const items = Array.from({ length: 9 }, (_, i) => ({ ...item, id: `row-${i}` }));
   const html = render({ ...initialFeed, items });
@@ -92,7 +110,16 @@ test('poll failures preserve good records, hidden tabs pause, and a valid respon
   const react = { useMemo: fn => fn(), useEffect: fn => { effect = fn; }, useState(value) {
     const i = cursor++; states[i] ??= value; return [states[i], next => { states[i] = next; }];
   } };
-  const outcomes = [{ ok: false }, { ok: true, json: async () => ({ ...initialFeed, items: [{ ...item, checkedAt: -1 }] }) }, { ok: true, json: async () => ({ items: [], checkedAt, stale: false }) }];
+  const refreshed = { ...initialFeed, items: [
+    { ...item, id: 'newest-row', brandName: 'Zeta', amount: '9.00', game: 'LUCKY365' },
+    item,
+  ] };
+  const outcomes = [
+    { ok: false },
+    { ok: true, json: async () => ({ ...initialFeed, items: [{ ...item, checkedAt: -1 }] }) },
+    { ok: true, json: async () => ({ ...initialFeed, items: [{ ...item, game: { unexpected: 'field' } }] }) },
+    { ok: true, json: async () => refreshed },
+  ];
   const View = load(react, { window, document, fetch: async (url, options) => { requests.push([url, options]); return outcomes.shift(); } });
   View({ initialFeed, lang: 'EN' });
   const cleanup = effect();
@@ -105,13 +132,15 @@ test('poll failures preserve good records, hidden tabs pause, and a valid respon
   assert.equal(states[1], true);
   await poll();
   assert.equal(states[0], initialFeed);
+  await poll();
+  assert.equal(states[0], initialFeed);
   document.hidden = true; listeners.get('visibilitychange')();
   assert.equal(timers.size, 0);
   document.hidden = false; listeners.get('visibilitychange')();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(states[0].items.length, 0);
+  assert.deepEqual(states[0].items.map(row => row.game), ['LUCKY365', 'JILI']);
   assert.equal(states[1], false);
-  assert.deepEqual(requests.map(([url]) => url), Array(3).fill('/api/withdrawals'));
+  assert.deepEqual(requests.map(([url]) => url), Array(4).fill('/api/withdrawals'));
   cleanup();
   assert.equal(timers.size, 0);
   assert.equal(listeners.size, 0);

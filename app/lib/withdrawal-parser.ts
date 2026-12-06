@@ -108,6 +108,18 @@ export function normalizedWithdrawalAmount(raw: unknown): string | null {
   return integer + "." + fraction;
 }
 
+/** Keep only a short public game or studio label from its designated field. */
+export function normalizedWithdrawalGame(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 128 || /[\p{Cc}\p{Cf}]/u.test(raw)) return null;
+  const label = raw.normalize("NFC").trim().replace(/\s+/gu, " ");
+  if (!label || label.length > 64 || !/\p{L}/u.test(label)
+    || !/^[\p{L}\p{M}\p{N} &'’().+_-]+$/u.test(label)
+    || /(?:\p{N}[ .()+-]*){7}/u.test(label) || /[\p{L}\p{N}][.][\p{L}]{2,}/u.test(label)
+    || /^(?:unknown|n[.]?a[.]?|none|null|undefined|not (?:available|published)|pending|deposit|withdrawal)$/i.test(label)
+    || /\b(?:member|username|player id|account|phone|mobile|e-?mail)\b/i.test(label)) return null;
+  return label;
+}
+
 /** null means the source cannot be verified; [] is a successful, empty withdrawal list. */
 export function parseWalletWithdrawals(body: string, currency: string): WithdrawalRecord[] | null {
   if (!currencies.has(currency) || body.length > 512 * 1024) return null;
@@ -127,9 +139,11 @@ export function parseWalletWithdrawals(body: string, currency: string): Withdraw
     if (!value) return null;
     const key = createHash("sha256").update("wallet-withdrawal:" + id).digest("hex");
     const previous = records.get(key);
-    if (previous && previous.amount !== value) return null;
-    // The public widget gives an amount and an ID, but no transaction timestamp.
-    records.set(key, { key, amount: value, currency, occurredAt: null });
+    // The guest template renders WITHDRAW[i].site as the game beside WITHDRAW[i].cash.
+    const label = normalizedWithdrawalGame(row.site);
+    const game = label !== null && label.toLowerCase() !== normalizedWithdrawalGame(row.mobile)?.toLowerCase() ? label : null;
+    if (previous && (previous.amount !== value || (previous.game && game && previous.game !== game))) return null;
+    records.set(key, { key, amount: value, currency, occurredAt: null, game: game ?? previous?.game ?? null });
   }
   return [...records.values()];
 }

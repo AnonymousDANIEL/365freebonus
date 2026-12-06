@@ -1,6 +1,8 @@
-/** Public records contain only the amount, currency and an optional publisher timestamp. */
+/** Internal parser output. Reference keys are scoped and hashed again before storage. */
 export type WithdrawalRecord = {
   key: string;
+  legacyKey?: string;
+  game?: string | null;
   amount: string;
   currency: string;
   occurredAt: number | null;
@@ -10,6 +12,7 @@ export type PublicWithdrawalItem = {
   id: string;
   brandName: string;
   brandSlug: string;
+  game: string | null;
   logoUrl: string;
   amount: string;
   currency: string;

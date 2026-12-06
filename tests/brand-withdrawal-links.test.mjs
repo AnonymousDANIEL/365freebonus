@@ -155,9 +155,9 @@ test("an independently configured homepage becomes a sanitized public withdrawal
   assert.deepEqual(calls, [configured]);
   const published = publicFeed.GET(); assert.equal(published.status, 200);
   const feed = await published.json();
-  assert.deepEqual(feed.items.map(row => [row.brandName, row.currency, row.amount]),
-    [["homepage-payouts", "MYR", "25.88"], ["homepage-payouts", "MYR", "50.10"]]);
-  assert.doesNotMatch(JSON.stringify(feed), /issuer\.example|visit\.example|RF98765|member|Game Studio|888\.00|555\.00/);
+  assert.deepEqual(feed.items.map(row => [row.brandName, row.currency, row.amount, row.game]),
+    [["homepage-payouts", "MYR", "25.88", "Game Studio"], ["homepage-payouts", "MYR", "50.10", "Game Studio"]]);
+  assert.doesNotMatch(JSON.stringify(feed), /issuer\.example|visit\.example|RF98765|member|legacyKey|888\.00|555\.00/);
   assert.equal((await sources.PUT(request("/api/admin/withdrawal-sources", "PUT",
     { brandId: brand.id, url: null, expectedUrl: configured }))).status, 200);
   assert.deepEqual((await publicFeed.GET().json()).items, []);

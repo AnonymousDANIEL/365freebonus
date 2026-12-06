@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isSafeImageUrl } from "./image-url";
 import { getSqlite } from "./sqlite";
+import { normalizedWithdrawalGame } from "./withdrawal-parser";
 import { normalizeWithdrawalSourceUrl } from "./withdrawal-fetch";
 import type { AdminWithdrawalSource, PublicWithdrawalFeed, WithdrawalRecord } from "./withdrawal-types";
 
@@ -37,7 +38,8 @@ function ensureSchema(db: DatabaseSync, now: number) {
       id TEXT PRIMARY KEY,
       brand_id TEXT NOT NULL REFERENCES withdrawal_sources(brand_id) ON DELETE CASCADE,
       amount TEXT NOT NULL, currency TEXT NOT NULL,
-      occurred_at INTEGER, first_seen_at INTEGER NOT NULL, position INTEGER NOT NULL
+      occurred_at INTEGER, first_seen_at INTEGER NOT NULL, position INTEGER NOT NULL,
+      game TEXT, arrival_order INTEGER NOT NULL DEFAULT 0, last_seen_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS withdrawal_records_brand ON withdrawal_records(brand_id);`);
   transaction(db, () => {
@@ -50,6 +52,24 @@ function ensureSchema(db: DatabaseSync, now: number) {
       db.exec("ALTER TABLE withdrawal_sources ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0");
       db.exec("UPDATE withdrawal_sources SET last_checked_at=MAX(verified_at,region_restricted_at)");
     }
+    const recordColumns = new Set(db.prepare("PRAGMA table_info(withdrawal_records)").all().map(c => c.name));
+    if (!recordColumns.has("game")) db.exec("ALTER TABLE withdrawal_records ADD COLUMN game TEXT");
+    if (!recordColumns.has("last_seen_at")) {
+      db.exec(`ALTER TABLE withdrawal_records ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0;
+        UPDATE withdrawal_records SET last_seen_at=COALESCE((SELECT verified_at FROM withdrawal_sources
+          WHERE brand_id=withdrawal_records.brand_id),first_seen_at)`);
+    }
+    if (!recordColumns.has("arrival_order")) {
+      // The old snapshots recorded discovery time and source position, but had no cross-source
+      // sequence for ties. Keep their available ordering and retain every existing public ID.
+      db.exec(`ALTER TABLE withdrawal_records ADD COLUMN arrival_order INTEGER NOT NULL DEFAULT 0;
+        WITH batches AS (SELECT id,rowid AS rid,first_seen_at,position,
+          MAX(rowid) OVER (PARTITION BY first_seen_at,brand_id) AS batch FROM withdrawal_records),
+        numbered AS MATERIALIZED (SELECT rid,ROW_NUMBER() OVER (
+          ORDER BY first_seen_at,batch,position DESC,id) AS seq FROM batches)
+        UPDATE withdrawal_records SET arrival_order=(SELECT seq FROM numbered WHERE rid=withdrawal_records.rowid)`);
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS withdrawal_records_arrival ON withdrawal_records(arrival_order DESC)");
     if (!db.prepare("PRAGMA table_info(brands)").all().some(column => column.name === "withdrawal_url")) {
       db.exec("ALTER TABLE brands ADD COLUMN withdrawal_url TEXT");
     }
@@ -95,7 +115,7 @@ export function getWithdrawalSourceCoverage(now = Date.now(), db = getSqlite()):
 // Both admin views select the same whitelisted fields and apply the same visibility/order rules.
 const adminRecordList = `(SELECT json_group_array(json_object('amount',amount,'currency',currency,'occurredAt',occurred_at))
            FROM (SELECT r.amount,r.currency,r.occurred_at FROM withdrawal_records r
-             WHERE r.brand_id=s.brand_id AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
+             WHERE r.brand_id=s.brand_id AND r.last_seen_at=s.verified_at AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
              ORDER BY r.occurred_at DESC,r.position,r.id LIMIT ?))`;
 
 export function getAdminWithdrawalRecords(brandId: string, now = Date.now(), db = getSqlite()) {
@@ -117,7 +137,7 @@ export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): 
       SELECT b.id AS brandId,b.name AS brandName,b.link AS brandUrl,b.withdrawal_url AS customUrl,b.sort_order,
         NULLIF(s.verified_at,0) AS verifiedAt,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,
         NULLIF(s.last_checked_at,0) AS checkedAt,
-        (SELECT COUNT(*) FROM withdrawal_records r WHERE r.brand_id=s.brand_id AND s.verified_at>=?
+        (SELECT COUNT(*) FROM withdrawal_records r WHERE r.brand_id=s.brand_id AND r.last_seen_at=s.verified_at AND s.verified_at>=?
           AND COALESCE(r.occurred_at,r.first_seen_at)>=?) AS recordCount,
         ${adminRecordList} AS preview
       FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource} WHERE ${visible}
@@ -167,23 +187,29 @@ export function claimWithdrawalSources(limit: number, now = Date.now(), db = get
   });
 }
 
+function scopedId(claim: WithdrawalClaim, key: string) {
+  return createHash("sha256").update(JSON.stringify([claim.brandId, claim.url, key])).digest("hex");
+}
+
 function validatedRows(claim: WithdrawalClaim, records: WithdrawalRecord[], now: number) {
   const unique = new Map<string, WithdrawalRecord>();
   if (records.length > 500) throw new RangeError("Oversized withdrawal snapshot");
   for (const record of records) {
     if (!record || typeof record.key !== "string" || !record.key || record.key.length > 512
+      || (record.legacyKey !== undefined && (typeof record.legacyKey !== "string" || !/^[a-f0-9]{64}$/.test(record.legacyKey)))
       || typeof record.amount !== "string" || !/^\d{1,20}(?:\.\d{1,8})?$/.test(record.amount) || !/[1-9]/.test(record.amount)
       || typeof record.currency !== "string" || !/^[A-Z]{3}$/.test(record.currency)
       || (record.occurredAt !== null && (!Number.isSafeInteger(record.occurredAt) || record.occurredAt <= 0 || record.occurredAt > now + MINUTE))) {
       throw new TypeError("Invalid withdrawal snapshot");
     }
     // Only this opaque, source-specific identity is stored. No source member, bank or transaction reference is published.
-    const id = createHash("sha256").update(JSON.stringify([claim.brandId, claim.url, record.key])).digest("hex");
+    const id = scopedId(claim, record.key);
+    const game = normalizedWithdrawalGame(record.game);
     const existing = unique.get(id);
-    if (existing && (existing.amount !== record.amount || existing.currency !== record.currency || existing.occurredAt !== record.occurredAt)) {
+    if (existing && (existing.amount !== record.amount || existing.currency !== record.currency || existing.occurredAt !== record.occurredAt || (existing.game && game && existing.game !== game))) {
       throw new TypeError("Conflicting withdrawal identity");
     }
-    unique.set(id, record);
+    unique.set(id, { ...record, game: game ?? existing?.game ?? null });
   }
   return unique;
 }
@@ -197,16 +223,45 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
     if (!source) return false;
     if (Array.isArray(outcome)) {
       const records = validatedRows(claim, outcome, now);
-      const previous = db.prepare("SELECT id,first_seen_at FROM withdrawal_records WHERE brand_id=?")
-        .all(claim.brandId) as { id: string; first_seen_at: number }[];
-      const firstSeen = new Map(previous.map(row => [row.id, row.first_seen_at]));
-      db.prepare("DELETE FROM withdrawal_records WHERE brand_id=?").run(claim.brandId);
-      const insert = db.prepare(`INSERT INTO withdrawal_records(id,brand_id,amount,currency,occurred_at,first_seen_at,position)
-        VALUES(?,?,?,?,?,?,?)`);
-      let position = 0;
-      for (const [id, record] of records) {
-        if (position >= MAX_SOURCE_ROWS) break;
-        insert.run(id, claim.brandId, record.amount, record.currency, record.occurredAt, firstSeen.get(id) ?? now, position++);
+      if (!records.size) {
+        db.prepare("DELETE FROM withdrawal_records WHERE brand_id=?").run(claim.brandId);
+      } else {
+        const previous = db.prepare("SELECT id,game FROM withdrawal_records WHERE brand_id=?")
+          .all(claim.brandId) as { id: string; game: string | null }[];
+        const known = new Map(previous.map(r => [r.id, r.game]));
+        // Before game labels were collected, no-reference HTML rows only had amount/currency/time.
+        // Enrich a previous ID in place only when a single labelled identity can account for it.
+        const siblings = new Map<string, number>();
+        for (const r of records.values()) if (r.legacyKey) siblings.set(r.legacyKey, (siblings.get(r.legacyKey) ?? 0) + 1);
+        const forget = db.prepare("DELETE FROM withdrawal_records WHERE brand_id=? AND id=?");
+        const seq = db.prepare("SELECT COALESCE(MAX(arrival_order),0) AS latest FROM withdrawal_records").get() as { latest: number };
+        const insert = db.prepare(`INSERT INTO withdrawal_records(id,brand_id,amount,currency,game,occurred_at,first_seen_at,arrival_order,last_seen_at,position)
+          VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET amount=excluded.amount,currency=excluded.currency,
+          game=COALESCE(excluded.game,withdrawal_records.game),occurred_at=excluded.occurred_at,
+          last_seen_at=excluded.last_seen_at,position=excluded.position`);
+        let pos = 0;
+        for (const [id, r] of records) {
+          if (pos >= MAX_SOURCE_ROWS) break;
+          let target = id;
+          if (r.legacyKey && r.game && !known.has(id)) {
+            const oldId = scopedId(claim, r.legacyKey);
+            if (known.has(oldId) && !records.has(oldId)) {
+              if (known.get(oldId) === r.game || (known.get(oldId) === null && siblings.get(r.legacyKey) === 1)) target = oldId;
+              else if (known.get(oldId) === null) forget.run(claim.brandId, oldId); // obsolete ambiguous summary
+            }
+          }
+          // The first row of a new source batch is its newest. Rechecking never changes its discovery order.
+          insert.run(target, claim.brandId, r.amount, r.currency, r.game ?? null, r.occurredAt, now,
+            seq.latest + records.size - pos, now, pos);
+          pos++;
+        }
+        // Keep recently observed withdrawals as they scroll off a provider's short homepage widget.
+        // A continuously displayed old row remains known (and expired) until it leaves the source.
+        db.prepare(`DELETE FROM withdrawal_records WHERE brand_id=? AND last_seen_at<>?
+          AND COALESCE(occurred_at,first_seen_at)<?`).run(claim.brandId, now, now - RETENTION);
+        db.prepare(`DELETE FROM withdrawal_records WHERE id IN (SELECT id FROM withdrawal_records
+          WHERE brand_id=? ORDER BY (last_seen_at=?) DESC,first_seen_at DESC,arrival_order DESC LIMIT -1 OFFSET ?)`)
+          .run(claim.brandId, now, MAX_SOURCE_ROWS);
       }
       db.prepare("UPDATE withdrawal_sources SET verified_at=?,last_checked_at=?,next_check_at=?,region_restricted_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
         .run(now, now, now + MINUTE, claim.brandId);
@@ -235,16 +290,13 @@ export function getPublicWithdrawalFeed(now = Date.now(), db = getSqlite()): Pub
       COUNT(*) FILTER (WHERE s.region_restricted_at>0) AS restrictedSources, MAX(s.region_restricted_at) AS lastAttemptAt
     FROM withdrawal_sources s JOIN brands b ON ${currentSource} WHERE ${visible}`)
     .get(late, now) as { checkedAt: number | null; delayed: number | null; restrictedSources: number; lastAttemptAt: number | null };
-  const rows = db.prepare(`WITH ranked AS (
-      SELECT r.id,b.name AS brandName,b.slug AS brandSlug,b.image_url AS logoUrl,r.amount,r.currency,
-        r.occurred_at AS occurredAt,s.verified_at AS checkedAt,
-        (s.failures>0 OR s.verified_at<?) AS stale,b.sort_order,
-        row_number() OVER (PARTITION BY b.id ORDER BY r.occurred_at DESC,r.position) AS brand_rank
-      FROM withdrawal_records r JOIN withdrawal_sources s ON s.brand_id=r.brand_id JOIN brands b ON ${currentSource}
-      WHERE ${visible} AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
-    ) SELECT id,brandName,brandSlug,logoUrl,amount,currency,occurredAt,checkedAt,stale FROM ranked
-    ORDER BY brand_rank,occurredAt DESC,sort_order,brandName,id LIMIT 500`).all(late, now, cutoff, cutoff) as {
-      id: string; brandName: string; brandSlug: string; logoUrl: string; amount: string; currency: string;
+  const rows = db.prepare(`SELECT r.id,b.name AS brandName,b.slug AS brandSlug,b.image_url AS logoUrl,
+      r.amount,r.currency,r.game,r.occurred_at AS occurredAt,r.last_seen_at AS checkedAt,
+      (s.failures>0 OR s.verified_at<?) AS stale
+    FROM withdrawal_records r JOIN withdrawal_sources s ON s.brand_id=r.brand_id JOIN brands b ON ${currentSource}
+    WHERE ${visible} AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
+    ORDER BY r.first_seen_at DESC,r.arrival_order DESC LIMIT 500`).all(late, now, cutoff, cutoff) as {
+      id: string; brandName: string; brandSlug: string; logoUrl: string; amount: string; currency: string; game: string | null;
       occurredAt: number | null; checkedAt: number; stale: number;
     }[];
   const items = rows.map(row => ({ ...row, logoUrl: isSafeImageUrl(row.logoUrl) ? row.logoUrl : "", stale: row.stale === 1 }));

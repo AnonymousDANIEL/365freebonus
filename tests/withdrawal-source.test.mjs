@@ -26,7 +26,7 @@ const html = [
   "script.setAttribute('src', 'https://cdn.vefrop.com/mobile/wallet/app.js?v='+VERSION);", "</script>",
 ].join("\n");
 const payload = JSON.stringify({ status: "SUCCESS", data: {
-  DEPOSIT: [{ id: "1", cash: "999.99" }], WITHDRAW: [{ id: "2", cash: "-42.50", mobile: "private-value" }],
+  DEPOSIT: [{ id: "1", cash: "999.99", site: "Wrong Game" }], WITHDRAW: [{ id: "2", cash: "-42.50", mobile: "private-value", site: "LUCKY365" }],
 } });
 function scenario(fixtures) {
   let now = 1_800_000_000_000;
@@ -45,7 +45,8 @@ test("validates the guest page and refreshes only the public widget on subsequen
   const { read, calls, advance } = scenario([{ text: html }, { text: payload }, { text: payload }, { text: "Widget now disabled" }]);
   const rows = await read("http://brand.example/offer#section");
   assert.deepEqual(rows.map(({ amount, currency, occurredAt }) => [amount, currency, occurredAt]), [["42.50", "MYR", null]]);
-  assert.doesNotMatch(JSON.stringify(rows), /999\.99|private-value/);
+  assert.equal(rows[0].game, "LUCKY365");
+  assert.doesNotMatch(JSON.stringify(rows), /999\.99|private-value|Wrong Game/);
   advance(60_000);
   assert.deepEqual(await read(home), rows);
   advance(5 * 60_000);
@@ -166,7 +167,7 @@ function renderedTableRead(text) { return scenario([{ text }]).read(dashboard); 
 
 test("reads only the withdrawal side of the public homepage wallet from inside the table header", async () => {
   const unrelated = '<aside><table><tr><td>Site total</td><td>RM555.15</td></tr></table></aside>';
-  const body = twinRow + depositOnlyRow + twinRow.replace("RM25.88", "RM56.05");
+  const body = twinRow + depositOnlyRow + twinRow.replace("RM25.88", "RM56.05").replace("Game studio", "JILI");
   for (const title of ["LIVE WITHDRAW", "LIVE TRANSACTION"]) {
     const html = unrelated + homepageWidget({ title, body });
     const newer = homepageWidget({ title, body: twinRow.replace("RM25.88", "RM150.00") });
@@ -175,8 +176,9 @@ test("reads only the withdrawal side of the public homepage wallet from inside t
     assert.deepEqual(rows.map(({ amount, currency, occurredAt }) => [amount, currency, occurredAt]), [
       ["25.88", "MYR", null], ["56.05", "MYR", null],
     ]);
-    assert.deepEqual(rows.map(row => Object.keys(row).sort()), Array(2).fill(["amount", "currency", "key", "occurredAt"]));
-    assert.doesNotMatch(JSON.stringify(rows), /member|60\*|Game studio|981\.35|310\.00|555\.15/);
+    assert.deepEqual(rows.map(row => Object.keys(row).sort()), Array(2).fill(["amount", "currency", "game", "key", "legacyKey", "occurredAt"]));
+    assert.deepEqual(rows.map(row => row.game), ["Game studio", "JILI"]);
+    assert.doesNotMatch(JSON.stringify(rows), /member|60\*|981\.35|310\.00|555\.15/);
     assert.deepEqual(await read(dashboard), rows);
     assert.deepEqual((await read(dashboard)).map(row => row.amount), ["150.00"]);
     assert.deepEqual(calls, Array(3).fill([dashboard, undefined]));
@@ -185,12 +187,13 @@ test("reads only the withdrawal side of the public homepage wallet from inside t
 
 test("reads a rendered withdrawal-only homepage panel even with an external wallet asset and no bootstrap", async () => {
   const row = (tag, cash) => `<tr><td>60******123<small>${tag}</small></td><td class="amount">${cash}</td><td>Game studio</td></tr>`;
-  const body = row("PLAYER WITHDRAWAL", "RM25.88") + row("PLAYER WITHDRAWAL", "RM181.62");
+  const body = row("PLAYER WITHDRAWAL", "RM25.88") + row("PLAYER WITHDRAWAL", "RM181.62").replace("Game studio", "MEGA888");
   const { read, calls } = scenario([{ text: inlineLoader + homepageWidget({ columns: "", body }) }]);
   const rows = await read(dashboard);
   assert.deepEqual(rows.map(row => [row.amount, row.currency, row.occurredAt]), [
     ["25.88", "MYR", null], ["181.62", "MYR", null],
   ]);
+  assert.deepEqual(rows.map(row => row.game), ["Game studio", "MEGA888"]);
   assert.deepEqual(calls, [[dashboard, undefined]]);
 });
 
@@ -255,4 +258,24 @@ test("region-denial diagnostics distinguish the homepage, an exact link and the 
     await assert.rejects(read(start), /restricts this region/);
     assert.deepEqual(messages, [["brand.example", "provider restricts this region " + expected]]);
   }
+});
+
+test("direct feeds associate game names or providers only with their own withdrawal", async () => {
+  const rows = [
+    { amount: 20, gameName: "Dolphin Reef", provider: "MEGA888" }, { amount: 20, provider: "MEGA888" },
+    { amount: 20, provider_name: "JILI" }, { id: "x", amount: 10, game: "ALICE", username: "Alice", bank: "Private Bank" },
+    { amount: 30, provider: "<b>private</b>" }, { amount: 15, game_name: "DEPOSIT GAME", type: "deposit" },
+  ];
+  const fixture = withdrawals => ({ text: JSON.stringify({ currency: "MYR", withdrawals }), contentType: "application/json" });
+  const { read } = scenario([fixture(rows), fixture(rows.toReversed())]);
+  const first = await read(home);
+  assert.deepEqual(first.map(record => record.game), ["Dolphin Reef", "MEGA888", "JILI", null, null]);
+  assert.doesNotMatch(JSON.stringify(first), /Alice|Private Bank|DEPOSIT GAME|<b>/);
+  const firstGroup = first.slice(0, 3);
+  assert.equal(new Set(firstGroup.map(r => r.key)).size, 3);
+  assert.equal(new Set(firstGroup.map(r => r.legacyKey)).size, 1);
+  const legacy = await scenario([fixture([{ amount: 20 }])]).read(home);
+  assert.equal(firstGroup[0].legacyKey, legacy[0].key);
+  assert.equal(first[3].legacyKey, undefined);
+  assert.deepEqual((await read(home)).map(r => r.key).toReversed(), first.map(r => r.key));
 });

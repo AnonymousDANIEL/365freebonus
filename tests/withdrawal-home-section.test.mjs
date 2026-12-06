@@ -31,7 +31,8 @@ test("reads visible player withdrawal rows without column headers or vendor-spec
   ]) {
     const rows = parse(html);
     assert.deepEqual(cash(rows), [["25.88", "MYR", null]]);
-    assert.doesNotMatch(JSON.stringify(rows), /850\.55|60\*|Game studio/);
+    assert.equal(rows[0].game, "Game studio");
+    assert.doesNotMatch(JSON.stringify(rows), /850\.55|60\*/);
   }
 });
 
@@ -44,4 +45,20 @@ test("excludes hidden, simulated or ranking panels and rejects unmarked rows, ex
     good.replace("RM25.88", "25.88"), good.replace("RM25.88", "RM25.88 USD"), good.replace("<small>", "<small hidden>")]) {
     assert.throws(() => parse(html), /format could not be verified/);
   }
+});
+
+test("named game and provider columns stay paired with the withdrawal regardless of column order", () => {
+  const head = "<tr><th>Game provider</th><th>Amount</th><th>Bank</th><th>Game name</th><th>Player</th></tr>";
+  const rows = [
+    ["ACEWIN", "RM201.20", "Private Bank", "<span>Dolphin Reef</span>", "private-one"],
+    ["TWOJ2", "RM10.28", "Private Bank", "", "private-two"],
+    ["JILI", "RM112.56", "Private Bank", "<span hidden>wrong</span>", "private-three"],
+    ["", "RM80.80", "Private Bank", "Private-Four", "private-four"],
+    ["", "RM6.28", "Private Bank", "PRIVATE BANK", "private-five"],
+  ].map(cells => "<tr>" + cells.map(cell => "<td>" + cell + "</td>").join("") + "</tr>").join("");
+  const result = parse(table("LIVE WITHDRAW", head, rows));
+  assert.deepEqual(result.map(({ amount, game }) => [amount, game]), [
+    ["201.20", "Dolphin Reef"], ["10.28", "TWOJ2"], ["112.56", "JILI"], ["80.80", null], ["6.28", null],
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /private|wrong/i);
 });

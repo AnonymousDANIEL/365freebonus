@@ -49,18 +49,18 @@ test("rejects unrelated wallets, logged-in pages, rankings, hidden widgets and e
   for (const page of excluded) assert.equal(discoverWalletWithdrawalSource(page), null);
 });
 
-test("reads only WITHDRAW rows and publishes only amount, currency, opaque key and nullable time", () => {
+test("reads the game from each WITHDRAW row and never copies deposits or member details", () => {
   const body = response({
-    DEPOSIT: [{ id: "11223344556", cash: "50000.00" }],
+    DEPOSIT: [{ id: "11223344556", cash: "50000.00", site: "DEPOSIT ONLY" }],
     WITHDRAW: [{ id: "21436587009", cash: "-012.5000", mobile: "PRIVATE MEMBER", site: "GAME STUDIO" }],
   });
   const records = parseWalletWithdrawals(body, "MYR");
   assert.equal(records.length, 1);
   const [record] = records;
   assert.match(record.key, /^[a-f0-9]{64}$/);
-  assert.deepEqual(record, { key: record.key, amount: "12.50", currency: "MYR", occurredAt: null });
+  assert.deepEqual(record, { key: record.key, amount: "12.50", currency: "MYR", occurredAt: null, game: "GAME STUDIO" });
   assert.equal(parseWalletWithdrawals(body, "MYR")[0].key, record.key);
-  assert.doesNotMatch(JSON.stringify(records), /PRIVATE MEMBER|STUDIO|21436587009|50000/);
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE MEMBER|DEPOSIT ONLY|21436587009|50000/);
 });
 
 test("distinguishes verified empty, duplicate, malformed and conflicting records", () => {
@@ -84,4 +84,20 @@ test("distinguishes verified empty, duplicate, malformed and conflicting records
   ]) {
     assert.equal(parseWalletWithdrawals(entry, "MYR"), null);
   }
+});
+
+test("keeps the exact game per wallet transaction, never guesses missing or unsafe games", () => {
+  const cases = [
+    ["META2", "META2"], ["918KISS", "918KISS"], ["  CRAZY  GAMING - SLOT ", "CRAZY GAMING - SLOT"],
+    ["LUCKY365", "LUCKY365"], ["JILI", "JILI"], ["VERTEX2", "VERTEX2"], [undefined, null], [null, null],
+    ["<b>JILI</b>", null], ["demo@example.com", null], ["hiddenUSER", null], ["60******123", null],
+    ["019-123-4567", null], ["user.example.com", null], ["John\u202eeoD", null], ["S".repeat(65), null],
+  ];
+  const rows = cases.map(([site], i) => ({ id: i + 1, cash: 50, mobile: "HiddenUser", site }));
+  const result = parseWalletWithdrawals(response({ WITHDRAW: rows }), "MYR");
+  assert.deepEqual(result.map(row => row.game), cases.map(([, expected]) => expected));
+  assert.equal(new Set(result.map(row => row.key)).size, rows.length);
+  const changed = parseWalletWithdrawals(response({ WITHDRAW: [{ ...rows[0], site: "ACEWIN" }] }), "MYR");
+  assert.equal(changed[0].key, result[0].key);
+  assert.equal(parseWalletWithdrawals(response({ WITHDRAW: [rows[0], { ...rows[0], site: "XYZ" }] }), "MYR"), null);
 });

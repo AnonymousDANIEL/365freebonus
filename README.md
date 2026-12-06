@@ -15,6 +15,12 @@ npm run dev
 
 The public directory works without admin configuration. The dashboard requires administrator login at `/login`. The content database is stored in `.data/directory.sqlite` by default.
 
+## Public live withdrawals
+
+Each brand has a separate withdrawal source in the admin dashboard. The public list shows the brand, amount and any game or studio named on the same withdrawal row. A dash means the source supplied no usable game label. Deposits and member details stay out of the list.
+
+The newest withdrawals detected across all brands appear at the top. New entries found together in one source keep the order shown by that source. Checking the same records again does not move them up.
+
 ## Administrator configuration
 
 Run `node scripts/create-admin.mjs` locally to generate a random password, scrypt password hash and session secret. Store the returned environment values in your deployment provider, and keep the password private. Never commit the output.

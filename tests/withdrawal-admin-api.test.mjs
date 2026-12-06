@@ -16,7 +16,7 @@ function write(relative, contents) {
 write("package.json", '{"type":"commonjs"}');
 symlinkSync(fileURLToPath(new URL("../node_modules", import.meta.url)), path.join(root, "node_modules"), "dir");
 for (const name of ["app/api/admin/withdrawal-sources/route", "app/api/admin/_security", "app/lib/auth-core",
-  "app/lib/withdrawal-store", "app/lib/withdrawal-fetch", "app/lib/image-url", "app/lib/sqlite"]) {
+  "app/lib/withdrawal-store", "app/lib/withdrawal-parser", "app/lib/withdrawal-fetch", "app/lib/image-url", "app/lib/sqlite"]) {
   const input = readFileSync(new URL("../" + name + ".ts", import.meta.url), "utf8");
   write(name + ".js", ts.transpileModule(input, { compilerOptions: { target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.CommonJS, esModuleInterop: true } }).outputText);

@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +10,7 @@ import ts from "typescript";
 
 const fixture = mkdtempSync(path.join(tmpdir(), "withdrawal-store-"));
 writeFileSync(path.join(fixture, "package.json"), '{"type":"commonjs"}');
-for (const name of ["withdrawal-store", "withdrawal-worker", "withdrawal-fetch", "image-url", "sqlite"]) {
+for (const name of ["withdrawal-store", "withdrawal-parser", "withdrawal-worker", "withdrawal-fetch", "image-url", "sqlite"]) {
   const file = readFileSync(new URL(`../app/lib/${name}.ts`, import.meta.url), "utf8");
   writeFileSync(path.join(fixture, name + ".js"), ts.transpileModule(file, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
@@ -48,7 +49,7 @@ test("only due, publicly visible brands are sampled; snapshots expose current lo
   finish(db, b, [row("b1", "20.00"), row("b2", "25.00")]);
   finish(db, a, [row(privateKey), row(privateKey), row("a2", "12.30")], now + 2);
   const result = feed(db, now + 2);
-  assert.deepEqual(result.items.map(r => [r.brandName, r.amount]), [["A", "125.00"], ["B", "20.00"], ["A", "12.30"], ["B", "25.00"]]);
+  assert.deepEqual(result.items.map(r => [r.brandName, r.amount]), [["A", "125.00"], ["A", "12.30"], ["B", "20.00"], ["B", "25.00"]]);
   assert.ok(result.items.every(r => r.occurredAt === null && r.currency === "MYR" && r.logoUrl.endsWith(".gif")));
   assert.equal(result.checkedAt, now + 2); assert.equal(result.stale, false);
   assert.equal(JSON.stringify(result).includes(privateKey), false);
@@ -206,7 +207,7 @@ test("custom source validation, visibility and brand deletion preserve source ow
   assert.deepEqual(claim(db), []);
 });
 
-test("a directory of 33 active brands can display each provider's five rows in fair source order", t => {
+test("a directory of 33 active brands orders simultaneous discoveries by check completion and source order", t => {
   const db = database(); t.after(() => db.close());
   for (let i = 0; i < 33; i++) add(db, `Brand${i}`, i);
   for (const current of claim(db, now, 33)) {
@@ -215,9 +216,85 @@ test("a directory of 33 active brands can display each provider's five rows in f
   const result = feed(db);
   assert.equal(result.items.length, 165);
   for (let i = 0; i < 33; i++) {
-    assert.equal(result.items[i].brandName, `Brand${i}`);
+    assert.equal(result.items[i*5].brandName, `Brand${32-i}`);
     assert.deepEqual(result.items.filter(r => r.brandName === `Brand${i}`).map(r => r.amount), ["1", "2", "3", "4", "5"]);
   }
+});
+
+test("new withdrawals lead globally by discovery, while source reranking, refreshes and a brand's sort_order cannot move old ones", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A", 99); add(db, "B", 0);
+  const [b, a] = claim(db, now, 2);
+  const item = (key, amt, game, stamp) => ({ ...row(key, amt, stamp), game });
+  const a1 = item("a1", "11.00", "TWOJ2", now - 10 * minute), a2 = item("a2", "12.00", "JILI", now);
+  const b1 = item("b1", "21.00", "META2", null), b2 = item("b2", "22.00", "VERTEX2", null);
+  finish(db, a, [a1,a2], now); finish(db, b, [b1,b2], now);
+  const original = feed(db).items;
+  assert.deepEqual(original.map(r => r.game), ["META2", "VERTEX2", "TWOJ2", "JILI"]);
+  const later = now + 5 * minute, claims = claim(db, later, 2);
+  const src = name => claims.find(c => c.brandId === name);
+  finish(db, src("B"), [b2,item("b3", "23.00", "LUCKY365", now - 3 * minute)], later);
+  finish(db, src("A"), [a2,item("a3", "13.00", "ACEWIN", now - 5 * minute),a1], later);
+  db.exec("UPDATE brands SET sort_order=200 WHERE id='B'");
+  const next = feed(db, later);
+  assert.deepEqual(next.items.map(r => r.game), ["ACEWIN","LUCKY365","META2","VERTEX2","TWOJ2","JILI"]);
+  assert.deepEqual(next.items.slice(2).map(r => r.id), original.map(r => r.id));
+  assert.equal(next.items[2].checkedAt, now); // It left the source's small widget.
+  assert.equal(next.items[3].checkedAt, later);
+  assert.equal(next.stale, false); assert.ok(next.items.every(r => !r.stale));
+  assert.equal(store.listAdminWithdrawalSources(later, db).find(s => s.brandId === "B").recordCount, 2);
+  const again = later + minute;
+  for (const c of claim(db,again,2)) finish(db,c,c.brandId === "B" ? [b1,b2] : [a2,a1],again);
+  assert.deepEqual(feed(db,again).items.map(r => r.id), next.items.map(r => r.id));
+});
+
+test("rolling history is bounded, is redacted on read, and an empty or restricted source revokes its older rows", t => {
+  const db = database(); t.after(() => db.close()); add(db,"A"); add(db,"B");
+  const set = (n, count) => Array.from({length:count}, (_,i) => ({...row(String(n+i), (n+i)+".00"),game:"MEMBER private ID"}));
+  const [a,b] = claim(db,now,2); finish(db,a,set(1,100)); finish(db,b,[{...row("1"),game:"https://malicious.invalid"}]);
+  const later = now+minute;
+  for(const c of claim(db,later,2)) finish(db,c,c.brandId === "A" ? set(101,3) : [{...row("2"),game:"JILI"}],later);
+  const result = feed(db,later); assert.equal(result.items.length,102);
+  assert.deepEqual(result.items.filter(r=>r.game).map(r=>r.game),["JILI"]);
+  assert.doesNotMatch(JSON.stringify(result), /private ID|malicious|legacyKey|first_seen_at|arrival_order/i);
+  const kept=result.items.filter(r=>r.brandName==="A");
+  assert.equal(kept.length,100); assert.deepEqual(kept.slice(0,4).map(r=>r.amount),["101.00","102.00","103.00","1.00"]);
+  for(const c of claim(db,later+minute,2)) finish(db,c,c.brandId==="A"?[]:"region-restricted",later+minute);
+  assert.deepEqual(feed(db,later+minute).items,[]);
+});
+
+test("old source snapshots migrate in place; game enrichment preserves first observation and leaves ambiguous no-reference amounts distinct", () => {
+  const filename = path.join(fixture,"game-upgrade.sqlite");
+  const old = database(filename);
+  const opaque = text => createHash("sha256").update(text).digest("hex");
+  const past = opaque("legacy-value-id"), amb = opaque("legacy-ambiguous-id");
+  let before;
+  try {
+    add(old,"A");
+    finish(old,claim(old)[0],[row(past),row(amb,"10.00"),row("explicit","11.00")]);
+    before = feed(old).items.map(r=>r.id);
+    old.exec(`DROP INDEX withdrawal_records_arrival; ALTER TABLE withdrawal_records DROP COLUMN game;
+      ALTER TABLE withdrawal_records DROP COLUMN arrival_order; ALTER TABLE withdrawal_records DROP COLUMN last_seen_at`);
+  } finally {old.close();}
+  const db=database(filename);
+  try {
+    let result=feed(db); assert.deepEqual(result.items.map(r=>r.id),before);
+    assert.ok(result.items.every(r=>r.game===null && r.checkedAt===now));
+    const matched={ ...row(opaque("past+JILI")), game:"JILI", legacyKey:past };
+    const left={ ...row(opaque("amb+META2"),"10.00"),game:"META2",legacyKey:amb };
+    const right={...row(opaque("amb+TWOJ2"),"10.00"),game:"TWOJ2",legacyKey:amb };
+    finish(db,claim(db,now+minute)[0],[right,left,matched,{...row("explicit","11.00"),game:"918KISS"}],now+minute);
+    result=feed(db,now+minute);
+    assert.deepEqual(result.items.map(r=>r.game), ["TWOJ2","META2","JILI","918KISS"]);
+    assert.deepEqual(result.items.slice(2).map(r=>r.id),[before[0],before[2]]);
+    assert.ok(!result.items.some(r=>r.id===before[1]));
+    const stable = result.items.map(r=>r.id);
+    finish(db,claim(db,now+2*minute)[0],[left,matched,right],now+2*minute);
+    assert.deepEqual(feed(db,now+2*minute).items.map(r=>r.id),stable);
+    // Later the same amount alone belongs to another game, with no transaction ID at this source.
+    finish(db,claim(db,now+3*minute)[0],[{...matched,key:opaque("past+ACEWIN"),game:"ACEWIN"}],now+3*minute);
+    const after = feed(db,now+3*minute).items; assert.equal(after[0].game,"ACEWIN");
+    assert.deepEqual(after.slice(1).map(r=>r.id),stable);
+  } finally {db.close();}
 });
 
 test("late responses cannot overwrite a newer lease, changed withdrawal source, unpublished or recreated brand", t => {

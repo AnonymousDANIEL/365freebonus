@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parse, type DefaultTreeAdapterTypes as HTML } from "parse5";
-import { normalizedWithdrawalAmount } from "./withdrawal-parser";
+import { normalizedWithdrawalAmount, normalizedWithdrawalGame } from "./withdrawal-parser";
 import type { WithdrawalRecord } from "./withdrawal-types";
 
 const maxPage = 1024 * 1024;
@@ -11,7 +11,7 @@ const withdrawalLabel = /^(?:(?:live|recent|latest)\s+)?withdraw(?:al)?s?(?:\s+(
 const typeWithdrawal = /^(?:withdraw(?:al)?|pengeluaran|提款|提现)$/i;
 const settled = /^(?:success(?:ful)?|completed|paid|settled|berjaya|selesai|成功|已完成|已支付)$/i;
 const moneyPattern = /^(-?)(?:([a-z]{2,3})\s*)?((?:\d{1,3}(?:,\d{3})+|\d{1,13})(?:\.\d{1,4})?)(?:\s*([a-z]{2,3}))?$/i;
-type PublicRow = { amount?: unknown; currency?: unknown; id?: unknown; time?: unknown; type?: unknown; status?: unknown };
+type PublicRow = { amount?: unknown; currency?: unknown; id?: unknown; time?: unknown; type?: unknown; status?: unknown; game?: unknown; provider?: unknown };
 
 function invalid(): never { throw new Error("Public withdrawal list format could not be verified"); }
 function currencyCode(value: unknown) {
@@ -30,6 +30,10 @@ function publishedTime(value: unknown): number | null {
   return instant > 0 ? instant : null;
 }
 
+function recordKey(identity: (string | number | null)[]) {
+  return createHash("sha256").update(JSON.stringify(["public-withdrawal", ...identity])).digest("hex");
+}
+
 function records(rows: PublicRow[], defaultCurrency?: unknown): WithdrawalRecord[] {
   if (rows.length > maxRows) invalid();
   const seen = new Map<string, WithdrawalRecord>();
@@ -45,14 +49,17 @@ function records(rows: PublicRow[], defaultCurrency?: unknown): WithdrawalRecord
     const amount = normalizedWithdrawalAmount(money[1] + money[3].replace(/,/g, ""));
     if (!amount) invalid();
     const occurredAt = publishedTime(row.time);
+    const game = normalizedWithdrawalGame(row.game) ?? normalizedWithdrawalGame(row.provider);
     // Without an explicit reference, indistinguishable rows collapse into one record.
     const id = row.id;
     if (id !== undefined && !((typeof id === "string" && id.trim() && id.length <= 256) || (typeof id === "number" && Number.isSafeInteger(id)))) invalid();
     const identity = id === undefined ? ["values", currency, amount, occurredAt] : ["id", String(id).trim()];
-    const key = createHash("sha256").update(JSON.stringify(["public-withdrawal", ...identity])).digest("hex");
+    const legacyKey = id === undefined && game ? recordKey(identity) : undefined;
+    const key = legacyKey && game ? recordKey([...identity, game]) : recordKey(identity);
     const prior = seen.get(key);
-    if (prior && (prior.amount !== amount || prior.currency !== currency || prior.occurredAt !== occurredAt)) invalid();
-    seen.set(key, { key, currency, amount, occurredAt });
+    if (prior && (prior.amount !== amount || prior.currency !== currency || prior.occurredAt !== occurredAt
+      || (game && prior.game && game !== prior.game))) invalid();
+    seen.set(key, { key, currency, amount, occurredAt, game: game ?? prior?.game ?? null, ...(legacyKey ? { legacyKey } : {}) });
   }
   return [...seen.values()];
 }
@@ -70,10 +77,14 @@ function jsonRecords(body: string): WithdrawalRecord[] | null {
   if (Object.keys(feed).some(field => !fields.has(field))) return null;
   if (feed.status !== undefined && (typeof feed.status !== "string" || !/^(success|ok)$/i.test(feed.status))) invalid();
   if (feed.withdrawals.length > maxRows) invalid();
-  const permitted = new Set(["id", "amount", "currency", "occurredAt", "time", "type", "status", "user", "member", "username", "bank"]);
+  const gameFields = ["gameName", "game_name", "game"];
+  const providerFields = ["gameProvider", "game_provider", "providerName", "provider_name", "provider"];
+  const permitted = new Set([...gameFields, ...providerFields, "id", "amount", "currency", "occurredAt", "time", "type", "status", "user", "member", "username", "bank"]);
   return records(feed.withdrawals.map(row => {
     if (!object(row) || Object.keys(row).some(field => !permitted.has(field)) || ("time" in row && "occurredAt" in row)) invalid();
-    return { id: row.id, amount: row.amount, currency: row.currency, time: row.occurredAt ?? row.time, type: row.type, status: row.status };
+    const label = (fields: string[]) => fields.map(field => normalizedWithdrawalGame(row[field])).find(value => value !== null
+      && ![row.user, row.member, row.username, row.bank, row.id].some(privateField => normalizedWithdrawalGame(privateField)?.toLowerCase() === value.toLowerCase()));
+    return { game: label(gameFields), provider: label(providerFields), id: row.id, amount: row.amount, currency: row.currency, time: row.occurredAt ?? row.time, type: row.type, status: row.status };
   }), feed.currency);
 }
 
@@ -208,7 +219,7 @@ function walletRows(table: HTML.Element): WithdrawalRecord[] | null {
       if (withdrawn.every(cell => /^[-–—]$/.test(textOf(cell)))) continue;
       if (!withdrawn.every(visible) || excludedWithdrawal(row, cells[2], cells[3])) continue;
       if (!amountOnly(textOf(cells[3])) || amountOnly(textOf(cells[2])) || amountOnly(textOf(cells[4]))) invalid();
-      result.push({ amount: textOf(cells[3]) });
+      result.push({ amount: textOf(cells[3]), game: gameCell(cells[4], [cells[2]]) });
     } else {
       const shown = cells.filter(visible);
       if (shown.length !== 3) invalid();
@@ -218,7 +229,7 @@ function walletRows(table: HTML.Element): WithdrawalRecord[] | null {
       const marked = /player\s+withdrawal\s*$/i.test(memberLabel);
       if (!marked && !(hasClass(shown[1], "amount") && /[*•]{2,}/.test(memberLabel))) invalid();
       if (!amountOnly(textOf(shown[1])) || amountOnly(memberLabel) || amountOnly(textOf(shown[2]))) invalid();
-      result.push({ amount: textOf(shown[1]) });
+      result.push({ amount: textOf(shown[1]), game: gameCell(shown[2], [shown[0]]) });
     }
   }
   return records(result);
@@ -233,8 +244,21 @@ const knownColumns: Array<[Column, RegExp]> = [
   ["status", /^(?:status|payment status|withdrawal status|状态|提款状态)$/i],
   ["time", /^(?:time|date|date (?:and |& )?time|withdrawal (?:date|time)|paid at|masa|tarikh|时间|提款时间|日期)$/i],
   ["member", /^(?:member(?: id| name)?|user(?:name| id| name)?|player(?: id| name)?|name|nama|ahli|pengguna|会员(?:名称)?|用户(?:名)?)$/i],
-  ["ignore", /^(?:#|no\.?|game(?: provider| studio| name)?|provider|bank(?: name)?|银行)$/i],
+  ["game", /^(?:game(?: name)?|permainan|nama permainan|游戏(?:名称)?)$/i],
+  ["provider", /^(?:(?:game )?(?:provider|studio|platform)(?: name)?|平台(?:名称)?|游戏商)$/i],
+  ["ignore", /^(?:#|no\.?|bank(?: name)?|银行)$/i],
 ];
+
+function gameCell(cell: HTML.Element, privateCells: HTML.Element[]) {
+  const game = normalizedWithdrawalGame(textOf(cell));
+  if (!game) return null;
+  for (const column of privateCells) {
+    for (const node of walk(column)) {
+      if ("value" in node && normalizedWithdrawalGame(node.value)?.toLowerCase() === game.toLowerCase()) return null;
+    }
+  }
+  return game;
+}
 
 // Some public homepages label the transaction in the member cell instead of providing column headers.
 function labeledPlayerRows(rows: HTML.Element[]): WithdrawalRecord[] {
@@ -246,8 +270,8 @@ function labeledPlayerRows(rows: HTML.Element[]): WithdrawalRecord[] {
     const [member, amount, game] = cells.map(textOf);
     if (excludedWithdrawal(row, cells[0], cells[1]) || nonWithdrawal.test(game)) continue;
     if (!/player\s+withdrawal\s*$/i.test(member) || /deposit|top[ -]?up|充值|存款/i.test(member)
-      || !amountOnly(amount) || amountOnly(game) || !game) invalid();
-    result.push({ amount });
+      || !amountOnly(amount) || amountOnly(game)) invalid();
+    result.push({ amount, game: gameCell(cells[2], [cells[0]]) });
   }
   return records(result);
 }
@@ -306,10 +330,15 @@ function htmlRecords(body: string, widgetOnly = false): WithdrawalRecord[] | nul
     const amount = cells[amountIndex];
     const members = cells.filter((_, i) => columns[i] === "member");
     if ((members.length ? members : [amount]).some(member => excludedWithdrawal(row, member, amount))) return [];
+    const otherCells = cells.filter((_, i) => ["member", "id", "ignore"].includes(columns[i]));
     const value: PublicRow = {};
     cells.forEach((cell, i) => {
       const column = columns[i];
       if (column === "ignore" || column === "member") return;
+      if (column === "game" || column === "provider") {
+        value[column] = gameCell(cell, otherCells);
+        return;
+      }
       const stamp = column === "time" ? children(cell).find(node => node.tagName === "time") : undefined;
       value[column] = stamp ? attribute(stamp, "datetime") ?? textOf(cell) : textOf(cell);
     });

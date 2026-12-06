@@ -9,20 +9,20 @@ type Language = 'EN' | 'BM' | '中文';
 const copy = {
   EN: {
     title: 'Live withdrawals',
-    brand: 'Brand', amount: 'Withdrawal amount', reported: 'Reported time', checked: 'Last checked',
-    delayed: 'Updates delayed', noTime: 'Time not published', empty: 'No public withdrawal records available yet.',
+    brand: 'Brand', amount: 'Withdrawal amount', game: 'Game', checked: 'Last checked',
+    delayed: 'Updates delayed', empty: 'No public withdrawal records available yet.',
     unavailable: 'Withdrawal records are temporarily unavailable.', more: 'Show more records', less: 'Show fewer records',
   },
   BM: {
     title: 'Rekod pengeluaran terkini',
-    brand: 'Jenama', amount: 'Jumlah pengeluaran', reported: 'Masa dilaporkan', checked: 'Semakan terakhir',
-    delayed: 'Kemas kini tertangguh', noTime: 'Masa tidak dinyatakan', empty: 'Belum ada rekod pengeluaran awam untuk dipaparkan.',
+    brand: 'Jenama', amount: 'Jumlah pengeluaran', game: 'Permainan', checked: 'Semakan terakhir',
+    delayed: 'Kemas kini tertangguh', empty: 'Belum ada rekod pengeluaran awam untuk dipaparkan.',
     unavailable: 'Rekod pengeluaran tidak tersedia buat masa ini.', more: 'Papar lebih banyak rekod', less: 'Papar lebih sedikit rekod',
   },
   '中文': {
     title: '实时提款记录',
-    brand: '品牌', amount: '提款金额', reported: '来源公布时间', checked: '最近检查',
-    delayed: '更新延迟', noTime: '未公布时间', empty: '暂无可展示的公开提款记录。',
+    brand: '品牌', amount: '提款金额', game: '游戏', checked: '最近检查',
+    delayed: '更新延迟', empty: '暂无可展示的公开提款记录。',
     unavailable: '暂时无法读取提款记录。', more: '查看更多记录', less: '收起记录',
   },
 };
@@ -44,6 +44,7 @@ function validFeed(value: unknown): value is PublicWithdrawalFeed {
       && typeof item.brandName === 'string' && !!item.brandName.trim() && typeof item.brandSlug === 'string' && typeof item.logoUrl === 'string'
       && typeof item.amount === 'string' && /^\d{1,20}(?:\.\d{1,8})?$/.test(item.amount)
       && typeof item.currency === 'string' && /^[A-Z]{3}$/.test(item.currency)
+      && (item.game == null || typeof item.game === 'string')
       && (item.occurredAt === null || timestamp(item.occurredAt)) && timestamp(item.checkedAt) && typeof item.stale === 'boolean');
 }
 
@@ -120,17 +121,17 @@ export default function LiveWithdrawals({ initialFeed, lang }: { initialFeed: Pu
       </header>
       {items.length ? <>
         <table className="withdrawal-table" aria-labelledby="withdrawals-title">
-          <thead><tr><th scope="col">{t.brand}</th><th scope="col" className="withdrawal-time">{t.reported} (MYT)</th><th scope="col">{t.amount}</th></tr></thead>
+          <thead><tr><th scope="col">{t.brand}</th><th scope="col" className="withdrawal-game">{t.game}</th><th scope="col">{t.amount}</th></tr></thead>
           <tbody>{items.map(item => <tr key={item.id}>
             <th scope="row"><div className="withdrawal-company">
               <BrandLogo key={item.logoUrl} url={item.logoUrl} name={item.brandName} />
               <span className="withdrawal-company-text">
                 <strong>{item.brandName}</strong>
-                <small className="withdrawal-mobile-time">{item.occurredAt === null ? t.noTime : <>{time(item.occurredAt)} MYT</>}</small>
+                <small className="withdrawal-mobile-game">{t.game} · {item.game || '—'}</small>
                 {item.stale && <small className="withdrawal-stale">{t.delayed} · {t.checked} {time(item.checkedAt)} MYT</small>}
               </span>
             </div></th>
-            <td className="withdrawal-time">{item.occurredAt === null ? t.noTime : time(item.occurredAt)}</td>
+            <td className="withdrawal-game">{item.game || '—'}</td>
             <td className="withdrawal-amount">{item.currency && <span>{item.currency} </span>}{item.amount}</td>
           </tr>)}</tbody>
         </table>
