@@ -371,6 +371,16 @@ test('album identifiers and media file IDs remain validated opaque values', () =
   assert.equal(prepare(message({ photo: [] })), null);
 });
 
+test('only a verified photo/video album may contain an uncaptioned attachment', () => {
+  const albumContext = {...context, allowUncaptionedAlbumMember: true};
+  const sibling = message({media_group_id:'12345', caption:undefined});
+  assert.equal(prepare(sibling), null);
+  assert.equal(prepareRelayMessage(sibling, albumContext).caption, '');
+  assert.equal(prepareRelayMessage({...sibling, media_group_id:undefined}, albumContext), null);
+  assert.equal(prepareRelayMessage({...sibling, has_protected_content:true}, albumContext), null);
+  assert.equal(prepareRelayMessage({...sibling, photo:undefined, animation:{file_id:'f',file_unique_id:'u'}}, albumContext), null);
+});
+
 test('relay long polling stays separate while ChatBot also receives gate membership and discovery updates', async t => {
   const calls = [];
   t.mock.method(https, 'request', (options, callback) => {

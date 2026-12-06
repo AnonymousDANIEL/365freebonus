@@ -5,6 +5,8 @@ import { open } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
+import type { RelayCaptionEntity } from "./telegram-relay-content";
+
 type TelegramMethod = "getMe" | "getChat" | "getChatMember" | "getWebhookInfo" | "getFile" | "sendMessage" | "sendPhoto" | "sendAnimation" | "sendVideo" | "sendDocument" | "editMessageCaption" | "createChatInviteLink";
 type TelegramBooleanMethod = "approveChatJoinRequest" | "declineChatJoinRequest" | "banChatMember" | "unbanChatMember";
 export type TelegramUpload = { field: "photo" | "animation" | "video" | "document"; fileName: string; mime: string; bytes: Buffer };
@@ -133,39 +135,106 @@ async function telegramPrivateMediaFileRequest(token: string, parameters: Record
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${kind}"; filename="${fileName}"\r\nContent-Type: ${mime}\r\n\r\n`));
     const prefix = Buffer.concat(parts), suffix = Buffer.from(`\r\n--${boundary}--\r\n`);
     if (prefix.length > 65_536) return null;
-    return await new Promise<TelegramReply<Record<string, unknown>>>(resolve => {
-      const source = handle.createReadStream({ autoClose: false, highWaterMark: 64 * 1024 });
-      let total = 0;
-      const body = Readable.from((async function* () {
-        yield prefix;
-        for await (const chunk of source) {
-          total += chunk.length;
-          if (total > upload.bytes) throw new Error("Media size changed.");
-          yield chunk;
-        }
-        if (total !== upload.bytes) throw new Error("Media size changed.");
-        yield suffix;
-      })());
-      let settled = false;
-      const finish = (value: TelegramReply<Record<string, unknown>>) => {
-        if (settled) return;
-        settled = true; body.destroy(); source.destroy(); resolve(value);
-      };
-      const outgoing = request({ hostname: "api.telegram.org", method: "POST", path: `/bot${token}/${privateMediaMethods[kind]}`,
-        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": prefix.length + upload.bytes + suffix.length },
-        signal: AbortSignal.timeout(kind === "photo" ? 20_000 : 40_000),
-      }, response => {
-        let content = "";
-        response.setEncoding("utf8");
-        response.on("data", chunk => { content += chunk; if (content.length > 65_536) response.destroy(); });
-        response.on("end", () => { try { finish(parseReply(content, asRecord)); } catch { finish(null); } });
-        response.on("error", () => finish(null)); response.on("close", () => finish(null));
-      });
-      outgoing.on("error", () => finish(null));
-      void pipeline(body, outgoing).catch(() => finish(null));
-    });
+    const source = handle.createReadStream({ autoClose: false, highWaterMark: 64 * 1024 });
+    let total = 0;
+    const body = Readable.from((async function* () {
+      yield prefix;
+      for await (const chunk of source) {
+        total += chunk.length;
+        if (total > upload.bytes) throw new Error("Media size changed.");
+        yield chunk;
+      }
+      if (total !== upload.bytes) throw new Error("Media size changed.");
+      yield suffix;
+    })());
+    try {
+      return await postTelegramStream(token, privateMediaMethods[kind], boundary, body, prefix.length + upload.bytes + suffix.length,
+        kind === "photo" ? 20_000 : 40_000, asRecord);
+    } finally { source.destroy(); }
   } catch { return null; }
   finally { await handle.close().catch(() => undefined); }
+}
+
+function postTelegramStream<Result>(token: string, method: string, boundary: string, body: Readable,
+  length: number, timeout: number, parse: (value: unknown) => Result | null): Promise<TelegramReply<Result>> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (value: TelegramReply<Result>) => {
+      if (settled) return;
+      settled = true;
+      body.destroy();
+      resolve(value);
+    };
+    const outgoing = request({ hostname: "api.telegram.org", method: "POST", path: `/bot${token}/${method}`,
+      headers: { "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": length },
+      signal: AbortSignal.timeout(timeout),
+    }, response => {
+      let content = "";
+      response.setEncoding("utf8");
+      const maxReplyLength = method === "sendMediaGroup" ? 524_288 : 65_536;
+      response.on("data", chunk => { content += chunk; if (content.length > maxReplyLength) response.destroy(); });
+      response.on("end", () => { try { finish(parseReply(content, parse)); } catch { finish(null); } });
+      response.on("error", () => finish(null));
+      response.on("close", () => finish(null));
+    });
+    outgoing.on("error", () => finish(null));
+    void pipeline(body, outgoing).catch(() => finish(null));
+  });
+}
+
+type RelayAlbumFile = { byteLength: number; readBytes: () => Buffer };
+export type RelayAlbumUpload = ({ bytes: Buffer } | RelayAlbumFile) & {
+  kind: "photo" | "video";
+  mime: string;
+  caption: string;
+  entities: readonly RelayCaptionEntity[];
+  spoiler: boolean;
+};
+
+export function relayAlbumUsesDocuments(media: readonly Pick<RelayAlbumUpload, "kind" | "mime">[]) {
+  return media.some(item => item.kind === "video" && item.mime !== "video/mp4");
+}
+
+export const RELAY_ALBUM_UPLOAD_TIMEOUT_MS = 150_000;
+
+export async function telegramRelayAlbumRequest(token: string, targetChatId: number, media: readonly RelayAlbumUpload[]): Promise<TelegramReply<Record<string, unknown>[]>> {
+  if (!Number.isSafeInteger(targetChatId) || targetChatId >= 0 || media.length < 2 || media.length > 10) return null;
+  const documents = relayAlbumUsesDocuments(media);
+  const boundary = `365freebonus-${randomBytes(18).toString("hex")}`;
+  const descriptors = [];
+  const parts: (Buffer | RelayAlbumFile)[] = [];
+  for (const [i, item] of media.entries()) {
+    const file = "bytes" in item ? item.bytes : item;
+    if (!Number.isSafeInteger(file.byteLength) || file.byteLength <= 0 || file.byteLength > privateMediaLimits[item.kind]
+      || item.caption.length > 1024 || !Array.isArray(item.entities)) return null;
+    if (item.kind === "photo" ? !/^image\/(jpeg|png|webp)$/.test(item.mime)
+      : item.kind !== "video" || !/^video\/[a-z0-9.+-]{1,80}$/.test(item.mime) || (!documents && item.mime !== "video/mp4")) return null;
+    if (documents && item.spoiler) return null;
+    const type = documents ? "document" : item.kind;
+    const name = `media${i}`;
+    const ext = ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+      "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv" } as Record<string,string>)[item.mime] || "bin";
+    descriptors.push({ type, media: `attach://${name}`, caption: item.caption, caption_entities: item.entities,
+      ...(type === "video" ? { supports_streaming: true } : {}), ...(item.spoiler && !documents ? { has_spoiler: true } : {}) });
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${name}.${ext}"\r\nContent-Type: ${item.mime}\r\n\r\n`),
+      file, Buffer.from("\r\n"));
+  }
+  const fields = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${targetChatId}\r\n--${boundary}\r\nContent-Disposition: form-data; name="media"\r\n\r\n${JSON.stringify(descriptors)}\r\n`);
+  parts.unshift(fields);
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+  // Read one file at a time. A ten-video album must not load ten SQLite blobs at once.
+  const body = Readable.from((function* () {
+    for (const part of parts) {
+      const bytes = Buffer.isBuffer(part) ? part : part.readBytes();
+      if (!Buffer.isBuffer(bytes) || bytes.length !== part.byteLength) throw new Error("Album media changed.");
+      for (let offset = 0; offset < bytes.length; offset += 65_536) yield bytes.subarray(offset, offset + 65_536);
+    }
+  })());
+  return postTelegramStream(token, "sendMediaGroup", boundary, body, parts.reduce((total, part) => total + part.byteLength, 0),
+    RELAY_ALBUM_UPLOAD_TIMEOUT_MS, value => {
+      const messages = asUpdates(value);
+      return messages?.length === media.length ? messages : null;
+    });
 }
 
 /** Moderation methods return true, rather than a Message or Chat object. */

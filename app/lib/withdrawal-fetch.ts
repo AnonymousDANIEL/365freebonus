@@ -22,7 +22,7 @@ for (const [address, prefix] of [
 const globalV6 = new BlockList();
 globalV6.addSubnet("2000::", 3, "ipv6");
 
-function safeUrl(value: string) {
+export function publicWithdrawalUrl(value: string) {
   const url = new URL(value);
   if (url.protocol !== "https:" || url.port || url.username || url.password
     || !url.hostname.includes(".") || isIP(url.hostname) || !/^[a-z0-9.-]+$/i.test(url.hostname)
@@ -78,7 +78,7 @@ function openSource(url: URL, signal: AbortSignal, body: string | undefined) {
 export async function fetchWithdrawalSource(input: string, options: WithdrawalFetchOptions = {}): Promise<{
   url: string; contentType: string; text: string;
 }> {
-  let url = safeUrl(input);
+  let url = publicWithdrawalUrl(input);
   const origins = options.allowedOrigins ?? [url.origin];
   const timeout = AbortSignal.timeout(DEADLINE_MS);
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
@@ -96,7 +96,7 @@ export async function fetchWithdrawalSource(input: string, options: WithdrawalFe
     try {
       if ([301, 302, 303, 307, 308].includes(response.statusCode ?? 0)) {
         if (body !== undefined || redirect >= MAX_REDIRECTS || !response.headers.location) throw new Error("Unsupported withdrawal redirect");
-        url = safeUrl(new URL(response.headers.location, url).href);
+        url = publicWithdrawalUrl(new URL(response.headers.location, url).href);
         continue;
       }
       if (response.statusCode !== 200) throw new Error("Withdrawal source unavailable");

@@ -85,7 +85,7 @@ export function discoverWalletWithdrawalSource(html: string): { merchantId: stri
   return null;
 }
 
-function amount(raw: unknown): string | null {
+export function normalizedWithdrawalAmount(raw: unknown): string | null {
   if (typeof raw !== "string" && typeof raw !== "number") return null;
   const match = /^-?(\d{1,13})(?:\.(\d{1,4}))?$/.exec(String(raw));
   if (!match) return null;
@@ -110,7 +110,7 @@ export function parseWalletWithdrawals(body: string, currency: string): Withdraw
     if (!object(row) || Object.keys(row).some(field => !walletRowFields.has(field))) return null;
     const id = row.id;
     if ((typeof id !== "string" && !(typeof id === "number" && Number.isSafeInteger(id))) || !/^[1-9]\d{0,20}$/.test(String(id))) return null;
-    const value = amount(row.cash);
+    const value = normalizedWithdrawalAmount(row.cash);
     if (!value) return null;
     const key = createHash("sha256").update("wallet-withdrawal:" + id).digest("hex");
     const previous = records.get(key);

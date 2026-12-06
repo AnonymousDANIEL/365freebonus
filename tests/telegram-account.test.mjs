@@ -69,6 +69,8 @@ exports.TelegramClient=class {
 `);
 writeFileSync(path.join(fixture, 'telegram-relay.js'), `
 exports.enqueuePersonalRelayMedia=async value=>{const s=require('teleproto').state;s.queue.push(value);if(s.onEnqueue)await s.onEnqueue(value);return s.consume;};
+exports.finishPersonalRelayAlbum=value=>{const s=require('teleproto').state;s.calls.push({method:'finishAlbum',value});return s.consume;};
+exports.discardPersonalRelayAlbum=value=>{const s=require('teleproto').state;s.calls.push({method:'discardAlbum',value});};
 exports.observeRelaySourceCaption=value=>{const s=require('teleproto').state;s.observations.push(value);if(s.onObserve)s.onObserve(value);return s.consume;};
 `);
 writeFileSync(path.join(fixture, 'telegram-relay-media.js'), `
@@ -154,7 +156,7 @@ async function readyAccountEdit(value=delivery()) {
   value.message.entities=value.message.entities.filter(entity=>!(entity instanceof Api.MessageEntityCustomEmoji));
   const lease='fixture-edit-lease',until=Date.now()+60000;
   db().prepare("UPDATE telegram_relay_outbox SET caption_edit_outcome='account_attempting',lease_id=?,lease_until=?").run(lease,until);
-  db().prepare('UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?').run(lease,until);
+  db().prepare('UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?').run(lease,until);
   return {targetChatId:target,relayRevision:'relay-generation',messageId:value.message.id,caption:value.caption,captionEntities:value.entities};
 }
 function cursor(id=source) { return db().prepare('SELECT last_message_id FROM telegram_personal_sources WHERE chat_id=?').get(id).last_message_id; }
@@ -763,7 +765,7 @@ test('personal caption edit refuses unsafe or unverified prerequisite '+change,a
   if(change==='wrong-target')input.targetChatId=source;
   if(change==='wrong-revision')input.relayRevision='other-revision';
   if(change==='unleased')db().prepare("UPDATE telegram_relay_outbox SET caption_edit_outcome='changed'").run();
-  if(change==='expired-relay-lease')db().prepare('UPDATE telegram_relay_state SET send_lease_until=0').run();
+  if(change==='expired-relay-lease')db().prepare('UPDATE telegram_relay_state SET caption_lease_until=0').run();
   if(change==='expired-row-lease')db().prepare('UPDATE telegram_relay_outbox SET lease_until=0').run();
   if(change==='row-caption')input.caption+=' changed';
   if(change==='unsupported-entity')input.captionEntities.push({type:'text_mention',offset:2,length:5});
@@ -1079,7 +1081,7 @@ test('ordinary editor and read-only recheck cannot accept each other\'s leased p
   db().prepare("UPDATE telegram_relay_outbox SET caption_edit_outcome='account_rechecking'").run();
   assert.deepEqual(await account.editVerifiedRelayCaptionWithAccount(input),{state:'unavailable',attempted:false,outcome:'unavailable'});
   assert.equal(telegram.state.calls.length,at);
-  db().prepare("UPDATE telegram_relay_state SET send_lease_id='different-worker'").run();
+  db().prepare("UPDATE telegram_relay_state SET caption_lease_id='different-worker'").run();
   assert.deepEqual(await account.recheckVerifiedRelayCaptionWithAccount(input),{state:'unavailable',attempted:false,outcome:'unavailable'});
   assert.equal(telegram.state.calls.length,at);
 });
@@ -1097,7 +1099,7 @@ test('read-only leased recheck reports already preserved artwork without invokin
 async function readyBlockedCaption(value=delivery()) {
   const input=await readyAccountEdit(value);
   db().prepare("UPDATE telegram_relay_outbox SET caption_edit_outcome='account_invalid',lease_id='',lease_until=0,last_error='fixture-blocked'").run();
-  db().prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0").run();
+  db().prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0").run();
   return input;
 }
 
@@ -1537,6 +1539,46 @@ test('captionless attached photos, videos and GIFs are watched and late captions
   dueSourceWatch();await account.pollTelegramAccountOnce();assert.equal(telegram.state.queue.length,3);
 });
 
+test('one shared caption releases a complete native mixed album across the source polling boundary',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  await login();await select();ready();
+  const singles=Array.from({length:19},(_,i)=>photo(41+i,{message:''}));
+  const group=[photo(60,{groupedId:'108',message:''}),video(61,{groupedId:'108',caption:'Shared caption'})];
+  telegram.state.messages=[...singles,...group,photo(62,{message:'Unrelated'})];
+  await account.pollTelegramAccountOnce();
+  assert.equal(cursor(),60);
+  assert.deepEqual(telegram.state.queue.map(item=>[item.sourceMessageId,item.caption,item.albumSourceMessageIds]),
+    [[60,'',[60,61]],[61,'Shared caption',[60,61]]]);
+  const completed=telegram.state.calls.filter(call=>call.method==='finishAlbum');
+  assert.equal(completed.length,1);
+  assert.deepEqual(completed[0].value.albumSourceMessageIds,[60,61]);
+});
+
+test('captionless albums wait for a source caption; a protected or personal album member suppresses the entire group',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  await login();await select();ready();
+  const blank=[photo(41,{groupedId:'105',message:''}),video(42,{groupedId:'105',caption:''})];
+  telegram.state.messages=[...blank,photo(43,{groupedId:'106'}),photo(44,{groupedId:'106',out:true}),
+    photo(45,{groupedId:'107'}),photo(46,{groupedId:'107',noforwards:true})];
+  now+=3000;
+  await account.pollTelegramAccountOnce();assert.equal(cursor(),46);
+  assert.equal(telegram.state.queue.length,0);assert.equal(telegram.state.calls.filter(call=>call.method==='download').length,0);
+  blank[1].message='New shared caption';dueSourceWatch();await account.pollTelegramAccountOnce();
+  assert.deepEqual(telegram.state.queue.map(item=>item.sourceMessageId),[41,42]);
+  assert.deepEqual(telegram.state.calls.filter(call=>call.method==='finishAlbum').map(call=>call.value.mediaGroupId),['105']);
+});
+
+test('partial album downloads do not advance the source cursor or release a partial post',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  await login();await select();ready();
+  telegram.state.messages=[photo(41,{groupedId:'108'}),photo(42,{groupedId:'108',message:''})];
+  telegram.state.onDownload=message=>{if(message.id===42)throw new Error('download interrupted');};
+  now+=3000;
+  await account.pollTelegramAccountOnce();
+  assert.equal(cursor(),40);assert.equal(telegram.state.calls.filter(call=>call.method==='finishAlbum').length,0);
+  assert.deepEqual(telegram.state.queue.map(item=>item.sourceMessageId),[41]);
+});
+
 test('source caption and entity changes within the same editDate are observed without downloading sent media again',async()=>{
   await login();await select();ready();
   const message=photo(41,{message:'⭐ Original',editDate:123,entities:[]});telegram.state.messages=[message];
@@ -1648,7 +1690,7 @@ async function readySourceCaptionEdit({custom=false,desiredCaption='Updated capt
   const desiredEntities=[{type:'url',offset:desiredCaption.indexOf('https://'),length:'https://365freebonus.com/'.length}];
   if(custom)desiredEntities.unshift({type:'custom_emoji',offset:0,length:1,custom_emoji_id:'-9007199254740993123'});
   db().prepare("UPDATE telegram_relay_outbox SET origin='account',account_generation=?,source_version=1,lease_id=?,lease_until=?,queued_at=?").run(stored().generation,lease,until,Date.now());
-  db().prepare('UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?').run(lease,until);
+  db().prepare('UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?').run(lease,until);
   db().prepare(`INSERT INTO telegram_personal_source_posts(source_chat_id,source_message_id,account_generation,relay_revision,
     selected_at,source_date,media_id_hash) VALUES(?,?,?,'relay-generation',?,?,?)`).run(source,outbox.source_message_id,stored().generation,
       db().prepare('SELECT selected_at FROM telegram_personal_sources WHERE chat_id=?').get(source).selected_at,Math.floor(Date.now()/1000),'media');
@@ -1662,6 +1704,17 @@ async function readySourceCaptionEdit({custom=false,desiredCaption='Updated capt
 
 test('a separately leased source caption version edits ordinary text without requiring Premium and reads back exact formatting',async()=>{
   const input=await readySourceCaptionEdit();telegram.state.me.premium=false;
+  const result=await account.editVerifiedRelayCaptionWithAccount(input);
+  assert.deepEqual(result,{state:'ok',attempted:true,outcome:'preserved'});
+  assert.equal(telegram.state.calls.filter(call=>call.method==='EditMessage').length,1);
+  assert.equal(telegram.state.messages[0].message,input.caption);
+});
+
+test('a newly captioned target album member may have an empty baseline without a keyboard',async()=>{
+  const input=await readySourceCaptionEdit();telegram.state.me.premium=false;
+  Object.assign(input.sourceEdit,{expectedCaption:'',expectedCaptionEntities:[]});
+  db().exec("UPDATE telegram_relay_outbox SET media_group_id='200',caption='',caption_entities='[]'; UPDATE telegram_relay_source_edits SET baseline_caption='',baseline_entities='[]'");
+  Object.assign(telegram.state.messages[0],{groupedId:'900',message:'',entities:[],replyMarkup:undefined});
   const result=await account.editVerifiedRelayCaptionWithAccount(input);
   assert.deepEqual(result,{state:'ok',attempted:true,outcome:'preserved'});
   assert.equal(telegram.state.calls.filter(call=>call.method==='EditMessage').length,1);
@@ -1888,7 +1941,7 @@ for(const scenario of [
     caption_metadata_recovery_count=?,source_content_hash=?,lease_id='',lease_until=0,last_error=?`).run(scenario.outcome,now+(scenario.delay||0),
       scenario.rechecks||0,scenario.recoveries||0,scenario.hash||'',
       'Telegram 未保留部分原始自定义 Emoji，请检查机器人的自定义 Emoji 使用权限。该消息不会自动重发。');
-  db().prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0").run();
+  db().prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0").run();
   if(scenario.sourceEdit)db().prepare(`INSERT INTO telegram_relay_source_edits(outbox_id,source_version,status,outcome,caption,caption_entities,
     baseline_caption,baseline_entities,created_at) VALUES(?,1,'failed','account_invalid','new','[]','old','[]',?)`).run(id,now);
   t.mock.method(Date,'now',()=>now);
@@ -1998,7 +2051,7 @@ async function readyCaptionObservation({custom=true}={}) {
   const lease='fixture-watch-lease',until=Date.now()+60000;
   db().prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='account_invalid_final',
     caption_watch_outcome='checking',caption_watch_source_version=source_version,lease_id=?,lease_until=?`).run(lease,until);
-  db().prepare('UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?').run(lease,until);
+  db().prepare('UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?').run(lease,until);
   return {...input,watch:{leaseId:lease,sourceVersion:0,allowRepair:true}};
 }
 
@@ -2138,6 +2191,20 @@ async function readyFocusedSourceRefresh() {
     .run(source,message.id,stored().generation,selectedAt,message.date,hash);
   return {message,input:{outboxId:outbox.id,relayRevision:'relay-generation',targetChatId:target}};
 }
+
+test('an overdue receive turn queues new captioned media before historical rereads despite pending caption work',async()=>{
+  const {message,input}=await readyFocusedSourceRefresh();
+  db().prepare('UPDATE telegram_personal_account SET last_polled_at=?').run(Date.now()-60_000);
+  db().prepare(`INSERT INTO telegram_relay_source_edits(outbox_id,source_version,caption,caption_entities,baseline_caption,baseline_entities,created_at)
+    VALUES(?,1,'updated','[]','old','[]',?)`).run(input.outboxId,Date.now());
+  db().prepare('UPDATE telegram_personal_sources SET last_message_id=? WHERE chat_id=?').run(message.id,source);
+  telegram.state.messages=[message,photo(42)];
+  let queueAtRecheck;
+  telegram.state.onGetMessages=()=>{queueAtRecheck=telegram.state.queue.map(job=>job.sourceMessageId);};
+  await account.pollTelegramAccountOnce();
+  assert.deepEqual(queueAtRecheck,[42]);assert.equal(cursor(),42);
+  assert.equal(db().prepare('SELECT status FROM telegram_relay_source_edits').get().status,'pending');
+});
 
 test('focused source refresh captures the exact latest version without downloading media or advancing a cursor',async()=>{
   const {message,input}=await readyFocusedSourceRefresh();const beforeCursor=cursor();

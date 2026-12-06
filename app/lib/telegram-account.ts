@@ -5,7 +5,7 @@ import { StringSession } from "teleproto/sessions";
 import bigInt from "big-integer";
 import { getSqlite } from "./sqlite";
 import { captionWatchAccountPriority, isCaptionWatchFocusCurrent } from "./telegram-caption-watch-cycle";
-import { inspectRelayDelivery, isRelayCustomEmojiId, normalizeRelayCaptionEntities, relayCaptionEntitiesMatch, relayCaptionFormattingMatches, relayKeyboard, type RelayCaptionEntity } from "./telegram-relay-content";
+import { inspectRelayDelivery, isGeneratedGameTipsCaption, isRelayCustomEmojiId, normalizeRelayCaptionEntities, relayCaptionEntitiesMatch, relayCaptionFormattingMatches, relayKeyboard, type RelayCaptionEntity } from "./telegram-relay-content";
 
 type Stage = "disconnected" | "code" | "password" | "connected";
 type AccountRow = {
@@ -172,7 +172,7 @@ function requireNoAccountBackoff(current: AccountRow, now: number) {
 }
 
 function claimAccount(db: DatabaseSync, now: number, options: {
-  connected?: boolean; respectBackoff?: boolean; purpose?: "interactive" | "caption" | "background";
+  connected?: boolean; respectBackoff?: boolean; purpose?: "interactive" | "caption" | "background" | "receive";
 } = {}): Claim {
   const claim = transaction(db, () => {
     const current = row(db);
@@ -181,7 +181,7 @@ function claimAccount(db: DatabaseSync, now: number, options: {
     if (options.respectBackoff) requireNoAccountBackoff(current, now);
     // Let the owner-requested channel list take one turn ahead of new background
     // claims without interrupting work that already holds the account lease.
-    if (current.refresh_requested_at > 0 && (options.purpose === "background" || options.purpose === "caption")) return null;
+    if (current.refresh_requested_at > 0 && options.purpose && options.purpose !== "interactive") return null;
     if (options.purpose === "background" && captionWatchAccountPriority(db, now)) return null;
     const leaseId = randomUUID();
     db.prepare("UPDATE telegram_personal_account SET lease_id=?,lease_until=? WHERE id='primary'").run(leaseId, now + LEASE_MS);
@@ -973,7 +973,7 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
   if (!Number.isSafeInteger(input.targetChatId) || input.targetChatId >= 0
     || !Number.isSafeInteger(input.messageId) || input.messageId <= 0 || input.messageId > 2147483647
     || typeof input.relayRevision !== "string" || !input.relayRevision
-    || typeof input.caption !== "string" || !input.caption.trim() || input.caption.length > 1024
+    || typeof input.caption !== "string" || (!input.caption.trim() && !(input.sourceEdit && input.caption === "")) || input.caption.length > 1024
     || !Array.isArray(input.captionEntities) || input.captionEntities.length > 1024) return invalid("input_invalid");
   const expected = normalizeRelayCaptionEntities(input.caption, input.captionEntities);
   const sourceEdit = input.sourceEdit;
@@ -984,7 +984,7 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
   const baselineEntities = sourceEdit?.expectedCaptionEntities ?? expected;
   if (sourceEdit && (!Number.isSafeInteger(sourceEdit.id) || sourceEdit.id <= 0
     || !Number.isSafeInteger(sourceEdit.version) || sourceEdit.version <= 0 || !sourceEdit.leaseId
-    || typeof baselineCaption !== "string" || !baselineCaption.trim() || baselineCaption.length > 1024
+    || typeof baselineCaption !== "string" || (baselineCaption !== "" && !baselineCaption.trim()) || baselineCaption.length > 1024
     || !relayCaptionEntitiesMatch(baselineCaption, baselineEntities, baselineEntities))) return invalid("input_invalid");
   const requiresPremium = watch ? expected.some(entity => entity.type === "custom_emoji")
     : !sourceEdit || [...expected, ...baselineEntities].some(entity => entity.type === "custom_emoji");
@@ -1002,16 +1002,16 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
     FROM telegram_promotion_settings WHERE id='primary'`).get() as {
       relay_enabled: number; relay_chat_id: string; relay_revision: string; token_ciphertext: string; relay_caption_watch_enabled: number;
     } | undefined;
-  const runtime = () => db.prepare(`SELECT target_chat_id,target_verified_at,ready_until,revision,bot_id,send_lease_id,send_lease_until
+  const runtime = () => db.prepare(`SELECT target_chat_id,target_verified_at,ready_until,revision,bot_id,caption_lease_id,caption_lease_until
     FROM telegram_relay_state WHERE id='primary'`).get() as {
       target_chat_id: number; target_verified_at: number; ready_until: number; revision: string; bot_id: number;
-      send_lease_id: string; send_lease_until: number;
+      caption_lease_id: string; caption_lease_until: number;
     } | undefined;
-  type EditReference = { id: number; caption: string; caption_entities: string; lease_id: string; lease_until: number; caption_edit_outcome: string;
+  type EditReference = { id: number; media_group_id: string; caption: string; caption_entities: string; lease_id: string; lease_until: number; caption_edit_outcome: string;
     origin: string; account_generation: string; source_selected_at: number; queued_at: number; source_chat_id: number; source_message_id: number; source_version: number; last_error: string; caption_edit_attempted_at: number;
     media_kind: string; caption_watch_outcome: string; caption_watch_source_version: number; caption_watch_edit_attempted_at: number;
     caption_watch_media_id: string; content_hash: string; visual_hash: string; sent_at: number | null };
-  const references = () => db.prepare(`SELECT id,caption,caption_entities,lease_id,lease_until,caption_edit_outcome,origin,account_generation,source_selected_at,queued_at,source_chat_id,source_message_id,source_version,last_error,caption_edit_attempted_at,
+  const references = () => db.prepare(`SELECT id,media_group_id,caption,caption_entities,lease_id,lease_until,caption_edit_outcome,origin,account_generation,source_selected_at,queued_at,source_chat_id,source_message_id,source_version,last_error,caption_edit_attempted_at,
     media_kind,caption_watch_outcome,caption_watch_source_version,caption_watch_edit_attempted_at,caption_watch_media_id,content_hash,visual_hash,sent_at
     FROM telegram_relay_outbox WHERE status='sent' AND revision=? AND message_id=? LIMIT 2`)
     .all(input.relayRevision, input.messageId) as EditReference[];
@@ -1082,8 +1082,14 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
     || !sourceEdit && !watch && (reference.caption_edit_outcome !== phase || !reference.lease_id || reference.lease_until <= now)
     || sourceEdit && (settings.relay_caption_watch_enabled !== 1 || phase !== "account_attempting" || reference.source_version !== sourceEdit.version || !sourceEditMatches(originalSourceEdit))
     || watch && (settings.relay_caption_watch_enabled !== 1 || !watchMatches(reference))
-    || !activeLeaseId || target.send_lease_id !== activeLeaseId || target.send_lease_until <= now
+    || !activeLeaseId || target.caption_lease_id !== activeLeaseId || target.caption_lease_until <= now
     || !sourceAllowed(reference) || !windowAllowed()) return unavailable();
+  if ((!baselineCaption || !input.caption) && (!sourceEdit || !reference.media_group_id)) return invalid("input_invalid");
+  // A freshly captioned album item can have an empty original caption and no keyboard.
+  // The bot attaches its fixed buttons after this verified edit.
+  const newlyCaptioned = Boolean(sourceEdit && reference.media_group_id && baselineCaption === "" && input.caption);
+  const menuAllowed = (matches: boolean, message: Api.Message) => matches ||
+    (newlyCaptioned && Boolean(message.groupedId) && message.replyMarkup == null);
   let legacyBaselineInvalid = false;
   try {
     const storedEntities: unknown = JSON.parse(reference.caption_entities);
@@ -1120,7 +1126,7 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
       && latest.relay_revision === settings.relay_revision && latest.token_ciphertext === settings.token_ciphertext
       && latestTarget?.target_chat_id === input.targetChatId && latestTarget.bot_id === target.bot_id
       && latestTarget.revision === input.relayRevision && latestTarget.target_verified_at > 0 && latestTarget.target_verified_at <= Date.now()
-      && latestTarget.ready_until > Date.now() && latestTarget.send_lease_id === activeLeaseId && latestTarget.send_lease_until > Date.now()
+      && latestTarget.ready_until > Date.now() && latestTarget.caption_lease_id === activeLeaseId && latestTarget.caption_lease_until > Date.now()
       && latestReference?.id === reference.id && latestReference.caption === reference.caption && latestReference.caption_entities === reference.caption_entities
       && (watch ? latest.relay_caption_watch_enabled === 1 && watchMatches(latestReference) : sourceEdit ? sourceEditMatches(sourceReference())
         && (attempted || latest.relay_caption_watch_enabled === 1)
@@ -1188,9 +1194,13 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
         else if (watch && reference.caption_watch_media_id && reference.caption_watch_media_id !== media) failure = "media_invalid";
         else if (!original) failure = "actual_entities_unsupported";
         else {
-          const actualKind = !watch ? reference.media_kind : before[0].media instanceof Api.MessageMediaPhoto ? "photo"
-            : before[0].media instanceof Api.MessageMediaDocument && before[0].media.document instanceof Api.Document
-              && before[0].media.document.attributes.some(attribute => attribute instanceof Api.DocumentAttributeAnimated) ? "animation" : "video";
+          const targetPost = before[0];
+          if (sourceEdit && (!baselineCaption || !input.caption) && !targetPost.groupedId) return invalid("media_invalid");
+          const targetDocument = targetPost.media instanceof Api.MessageMediaDocument && targetPost.media.document instanceof Api.Document
+            ? targetPost.media.document : undefined;
+          const imageInDocumentAlbum = Boolean(reference.media_group_id && targetPost.groupedId && targetDocument?.mimeType?.startsWith("image/"));
+          const actualKind = !watch ? reference.media_kind : targetPost.media instanceof Api.MessageMediaPhoto || imageInDocumentAlbum ? "photo"
+            : targetDocument?.attributes?.some(attribute => attribute instanceof Api.DocumentAttributeAnimated) ? "animation" : "video";
           if (watch && actualKind !== reference.media_kind) return invalid("media_invalid");
           if (watch && !reference.caption_watch_media_id) {
             // Historical deliveries lack a target media receipt. Different text
@@ -1245,7 +1255,7 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
           }
           if (sourceEdit || watch) {
             const desired = inspectRelayDelivery(input.caption, expected, original);
-            if (desired.captionMatches && desired.customEmojiPreserved && desired.linksSafe && desired.buttonsMatch
+            if (desired.captionMatches && desired.customEmojiPreserved && desired.linksSafe && menuAllowed(desired.buttonsMatch, targetPost)
               && relayCaptionFormattingMatches(input.caption, expected, original.caption_entities)) return { state: "ok", attempted: false, outcome: "preserved" };
             if (watch) {
               if (!watch.allowRepair || reference.caption_watch_edit_attempted_at > 0) return invalid("watch_readonly");
@@ -1262,7 +1272,7 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
             : baselineEntities;
           if (!verified.captionMatches) failure = "caption_mismatch";
           else if (!verified.linksSafe) failure = "actual_links_unsafe";
-          else if (!verified.buttonsMatch) failure = "buttons_mismatch";
+          else if (!menuAllowed(verified.buttonsMatch, targetPost)) failure = "buttons_mismatch";
           else if (sourceEdit ? !relayCaptionFormattingMatches(baselineCaption, baselineExpected, original.caption_entities)
             || allowMissingBaselineCustom && !customEmojiSubset(baselineCaption, baselineEntities, original.caption_entities)
             : !customEmojiSubset(baselineCaption, baselineEntities, original.caption_entities)) failure = "stored_entities_mismatch";
@@ -1327,7 +1337,7 @@ async function runVerifiedRelayCaptionWithAccount(input: VerifiedCaptionInput,
         const actual = relayDeliveryMessage(after[0]);
         if (actual) {
           const inspected = inspectRelayDelivery(input.caption, expected, actual);
-          if (inspected.captionMatches && inspected.customEmojiPreserved && inspected.linksSafe && inspected.buttonsMatch
+          if (inspected.captionMatches && inspected.customEmojiPreserved && inspected.linksSafe && menuAllowed(inspected.buttonsMatch, after[0])
             && relayCaptionFormattingMatches(input.caption, expected, actual.caption_entities))
             return { state: "ok", attempted: true, outcome: "preserved" };
         }
@@ -1627,9 +1637,9 @@ export async function refreshRelayCaptionSourceWithAccount(input: {
   const db = getSqlite(), current = row(db), now = Date.now();
   type Reference = { id: number; status: string; message_id: number | null; revision: string; origin: string;
     source_chat_id: number; source_message_id: number; account_generation: string; source_selected_at: number; queued_at: number;
-    file_unique_id: string; media_kind: "photo" | "animation" | "video"; source_version: number; source_content_hash: string };
+    file_unique_id: string; media_group_id: string; media_kind: "photo" | "animation" | "video"; source_version: number; source_content_hash: string };
   const reference = () => db.prepare(`SELECT id,status,message_id,revision,origin,source_chat_id,source_message_id,
-    account_generation,source_selected_at,queued_at,file_unique_id,media_kind,source_version,source_content_hash FROM telegram_relay_outbox WHERE id=?`).get(input.outboxId) as Reference | undefined;
+    account_generation,source_selected_at,queued_at,file_unique_id,media_group_id,media_kind,source_version,source_content_hash FROM telegram_relay_outbox WHERE id=?`).get(input.outboxId) as Reference | undefined;
   const configuration = () => db.prepare(`SELECT relay_enabled,relay_revision,relay_started_at,relay_caption_watch_enabled,token_ciphertext
     FROM telegram_promotion_settings WHERE id='primary'`).get() as {
       relay_enabled: number; relay_revision: string; relay_started_at: number; relay_caption_watch_enabled: number; token_ciphertext: string;
@@ -1708,7 +1718,7 @@ export async function refreshRelayCaptionSourceWithAccount(input: {
     const media = await eligibleSourceMedia(client, message, job.source_chat_id, Math.max(source.selected_at, settings.relay_started_at),
       false, target.bot_id, remaining());
     if (!media || media.mediaKind !== job.media_kind || sourceMediaHash(media.mediaId) !== post.media_id_hash) return waiting("source_media_changed");
-    if (!message.message?.trim()) return waiting("source_caption_missing");
+    if (!message.message?.trim() && (!job.media_group_id || message.groupedId?.toString() !== job.media_group_id)) return waiting("source_caption_missing");
     const { observeRelaySourceCaption } = await import("./telegram-relay");
     if (!active()) return waiting("source_inactive");
     const accepted = observeRelaySourceCaption({ sourceChatId: job.source_chat_id, sourceMessageId: job.source_message_id,
@@ -1770,12 +1780,14 @@ export async function pollTelegramAccountOnce() {
   const target = db.prepare("SELECT target_chat_id,ready_until,bot_id,revision FROM telegram_relay_state WHERE id='primary'").get() as { target_chat_id: number; ready_until: number; bot_id: number; revision: string } | undefined;
   const ready = relay?.relay_enabled === 1 && target && target.ready_until > Date.now() && target.revision === relay.relay_revision && target.target_chat_id < 0;
   const repairNow = Date.now();
+  // A succession of different due captions must not reserve every free account turn from source discovery.
+  const receiveOverdue = repairNow - (current.last_polled_at || current.synced_at) >= 3 * POLL_MS;
   const serialWatch = relay?.relay_caption_serial_enabled === 1 && relay.relay_caption_watch_enabled === 1;
   const focus = serialWatch ? (await import("./telegram-caption-watch-cycle")).captionWatchFocus(db, repairNow) : null;
   // Reserve the next lease window after a source-caption preflight has already
   // waited. Otherwise receive can reacquire the account just before its retry
   // and repeatedly exhaust a healthy version's bounded busy waits.
-  if (ready && relay.relay_caption_watch_enabled === 1
+  if (!receiveOverdue && ready && relay.relay_caption_watch_enabled === 1
     && (!serialWatch || focus && focus.retryAt <= repairNow && captionWatchAccountPriority(db, repairNow))
     && db.prepare(`SELECT 1 FROM telegram_relay_source_edits e JOIN telegram_relay_outbox o ON o.id=e.outbox_id
     JOIN telegram_personal_sources s ON s.chat_id=o.source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0
@@ -1785,7 +1797,7 @@ export async function pollTelegramAccountOnce() {
     .get(target.target_chat_id, current.generation, repairNow, repairNow + LEASE_MS, relay.relay_revision, ...(serialWatch ? [focus!.outboxId] : []))) return;
   // Initial Emoji repairs share the same lease reservation as source updates.
   // Match the actual worker's eligibility so obsolete work cannot block receive.
-  if (ready && !serialWatch && db.prepare(`SELECT 1 FROM telegram_relay_outbox o
+  if (!receiveOverdue && ready && !serialWatch && db.prepare(`SELECT 1 FROM telegram_relay_outbox o
     JOIN telegram_personal_sources s ON s.chat_id=o.source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0
       AND s.selected_at=o.source_selected_at AND s.selected_at>0 AND s.chat_id<>?
     WHERE o.origin='account' AND o.account_generation=? AND o.status='sent' AND o.revision=? AND o.message_id>0
@@ -1809,7 +1821,7 @@ export async function pollTelegramAccountOnce() {
   const source = ready ? db.prepare(`SELECT * FROM telegram_personal_sources WHERE selected=1 AND joined=1
     AND chat_id<>? ORDER BY CASE WHEN chat_id>? THEN 0 ELSE 1 END,chat_id LIMIT 1`).get(target.target_chat_id, current.poll_source_id) as SourceRow | undefined : undefined;
   if (!refreshDue && !source) return;
-  const claim = claimAccount(db, Date.now(), { connected: true, respectBackoff: true, purpose: "background" });
+  const claim = claimAccount(db, Date.now(), { connected: true, respectBackoff: true, purpose: receiveOverdue && source ? "receive" : "background" });
   let client: TelegramClient | undefined;
   try {
     client = makeClient(unseal<Credentials>(claim.row.config_ciphertext), unseal<string>(claim.row.session_ciphertext));
@@ -1842,8 +1854,9 @@ export async function pollTelegramAccountOnce() {
         AND p.id='primary' AND p.relay_enabled=1 AND p.relay_revision=?
         AND r.id='primary' AND r.revision=p.relay_revision AND r.target_chat_id=? AND r.target_chat_id<>s.chat_id
         AND r.bot_id=? AND r.ready_until>?`).get(selected.chat_id, selected.selected_at, relay.relay_revision, target.target_chat_id, target.bot_id, Date.now()));
+    type SourceMedia = NonNullable<Awaited<ReturnType<typeof eligibleSourceMedia>>>;
     let recheckDownloads = 0;
-    const consume = async (message: Api.Message, media: NonNullable<Awaited<ReturnType<typeof eligibleSourceMedia>>>, rechecking = false) => {
+    const consumeItem = async (message: Api.Message, media: SourceMedia, rechecking: boolean, albumSourceMessageIds?: number[]) => {
       if (!sourceActive()) return false;
       const { enqueuePersonalRelayMedia, observeRelaySourceCaption } = await import("./telegram-relay");
       const known = db.prepare("SELECT 1 FROM telegram_relay_outbox WHERE source_chat_id=? AND source_message_id=?")
@@ -1853,7 +1866,7 @@ export async function pollTelegramAccountOnce() {
         caption: message.message, captionEntities: captionEntities(message.entities),
         expectedCustomEmojiCount: (message.entities || []).filter(entity => entity.className === "MessageEntityCustomEmoji").length,
         origin: "account", accountGeneration: claim.row.generation, sourceSelectedAt: selected.selected_at, relayRevision: relay.relay_revision });
-      if (!message.message?.trim()) return true;
+      if (!message.message?.trim() && !albumSourceMessageIds) return true;
       if (rechecking && recheckDownloads++ >= 1) return false;
       renew(db, claim);
       let bytes: string | Buffer | undefined;
@@ -1864,14 +1877,18 @@ export async function pollTelegramAccountOnce() {
             if (Number(downloaded.toString()) > media.max || Number(total.toString()) > media.max) throw new OversizeMediaError();
           },
         }), remaining());
-      } catch (error) { if (error instanceof OversizeMediaError) return true; throw error; }
+      } catch (error) { if (error instanceof OversizeMediaError && !albumSourceMessageIds) return true; throw error; }
       renew(db, claim);
-      if (Buffer.isBuffer(bytes) && bytes.length > media.max) return true;
+      if (Buffer.isBuffer(bytes) && bytes.length > media.max) {
+        if (albumSourceMessageIds) throw new OversizeMediaError();
+        return true;
+      }
       if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new TelegramAccountError(TEMP_ERROR, 502);
       if (!sourceActive()) return false;
       const consumed = await enqueuePersonalRelayMedia({ sourceChatId: selected.chat_id, sourceMessageId: message.id,
         sourceDate: message.date, relayRevision: relay.relay_revision,
-        mediaGroupId: message.groupedId?.toString() || "", caption: message.message, captionEntities: captionEntities(message.entities),
+        mediaGroupId: albumSourceMessageIds ? message.groupedId!.toString() : "", albumSourceMessageIds,
+        caption: message.message || "", captionEntities: captionEntities(message.entities),
         expectedCustomEmojiCount: (message.entities || []).filter(entity => entity.className === "MessageEntityCustomEmoji").length,
         mediaKind: media.mediaKind, bytes, hasSpoiler: (message.media instanceof Api.MessageMediaPhoto || message.media instanceof Api.MessageMediaDocument) && message.media.spoiler === true,
         sourceMediaId: media.mediaId, accountGeneration: claim.row.generation, sourceSelectedAt: selected.selected_at,
@@ -1882,6 +1899,88 @@ export async function pollTelegramAccountOnce() {
     const acceptSnapshot = (message: Api.Message, mediaId: string) => db.prepare(`UPDATE telegram_personal_source_posts
       SET revision_hash=?,checked_at=? WHERE source_chat_id=? AND source_message_id=? AND account_generation=? AND relay_revision=? AND selected_at=?`)
       .run(sourcePostHash(message, mediaId), Date.now(), selected.chat_id, message.id, claim.row.generation, relay.relay_revision, selected.selected_at);
+    const processedAlbums = new Set<string>();
+    const consume = async (message: Api.Message, media: SourceMedia, rechecking = false): Promise<boolean> => {
+      const mediaGroupId = message.groupedId?.toString();
+      if (!mediaGroupId) return consumeItem(message, media, rechecking);
+      if (!sourceActive()) return false;
+      if (processedAlbums.has(mediaGroupId)) return true;
+      const delivered = db.prepare(`SELECT 1 FROM telegram_relay_outbox WHERE source_chat_id=? AND source_message_id=?
+        AND status IN ('sent','sending','unknown')`).get(selected.chat_id, message.id);
+      if (delivered) return consumeItem(message, media, rechecking);
+      // Telegram assigns neighboring channel message IDs to the members of a single album.
+      // Read past the polling page boundary before releasing any member for delivery.
+      const first = Math.max(1, message.id - 20), end = Math.min(2147483647, message.id + 20);
+      const ids = Array.from({ length: end - first + 1 }, (_, index) => first + index);
+      renew(db, claim);
+      const neighbors = await bounded(client!, client!.getMessages(peer.input, { ids, limit: ids.length }), remaining());
+      renew(db, claim);
+      if (!sourceActive()) return false;
+      const album = neighbors.filter((item): item is Api.Message => item instanceof Api.Message && ids.includes(item.id)
+        && inSourceChannel(item, selected.chat_id) && item.groupedId?.toString() === mediaGroupId).sort((a, b) => a.id - b.id);
+      if (!album.some(item => item.id === message.id) || new Set(album.map(item => item.id)).size !== album.length) return false;
+      const scope = { sourceChatId: selected.chat_id, mediaGroupId, sourceSelectedAt: selected.selected_at,
+        relayRevision: relay.relay_revision, accountGeneration: claim.row.generation };
+      const { finishPersonalRelayAlbum, discardPersonalRelayAlbum } = await import("./telegram-relay");
+      const discard = () => { discardPersonalRelayAlbum(scope); processedAlbums.add(mediaGroupId); return true; };
+      if (album.length > 10) return discard();
+      // Give newly arriving group updates a moment to settle. A lone surviving older member
+      // can be forwarded normally if the other original messages were deleted at the source.
+      if (album.length === 1 && Date.now() - album[0].date * 1000 < 2000) return false;
+      const entries: { message: Api.Message; media: SourceMedia }[] = [];
+      for (const member of album) {
+        // Do not backfill a selection made in the middle of a historical album. A tracked
+        // post is eligible when its caption arrives later or a previous read was interrupted.
+        if (member.id <= selected.last_message_id && !db.prepare(`SELECT 1 FROM telegram_personal_source_posts
+          WHERE source_chat_id=? AND source_message_id=? AND selected_at=? AND relay_revision=? AND account_generation=?`)
+          .get(selected.chat_id, member.id, selected.selected_at, relay.relay_revision, claim.row.generation)) return discard();
+        const memberMedia = await readMedia(member);
+        if (!sourceActive()) return false;
+        if (!memberMedia || memberMedia.mediaKind === "animation" || isGeneratedGameTipsCaption(member.message || "")) return discard();
+        entries.push({ message: member, media: memberMedia });
+      }
+      for (const entry of entries) rememberSourcePost(db, selected, entry.message, entry.media.mediaId, claim.row.generation, relay.relay_revision);
+      if (!entries.some(entry => entry.message.message?.trim())) return discard();
+      const manifest = album.map(member => member.id);
+      if (rechecking && recheckDownloads++ >= 1) return false;
+      try {
+        for (const entry of entries) {
+          if (!await consumeItem(entry.message, entry.media, false, manifest.length > 1 ? manifest : undefined)) return false;
+        }
+      } catch (error) { if (error instanceof OversizeMediaError) return discard(); throw error; }
+      if (!sourceActive() || (manifest.length > 1 && !finishPersonalRelayAlbum({ ...scope, albumSourceMessageIds: manifest }))) return false;
+      for (const entry of entries) acceptSnapshot(entry.message, entry.media.mediaId);
+      processedAlbums.add(mediaGroupId);
+      return true;
+    };
+    const iterator = client.iterMessages(peer.input, { minId: selected.last_message_id, reverse: true, limit: 20 })[Symbol.asyncIterator]();
+    let last = selected.last_message_id;
+    for (;;) {
+      if (Date.now() >= pollDeadline) break;
+      renew(db, claim);
+      const next = await bounded(client, iterator.next(), remaining());
+      if (next.done) break;
+      const message = next.value, messageId = message.id;
+      if (!Number.isSafeInteger(messageId) || messageId <= last) continue;
+      if (message instanceof Api.Message && !inSourceChannel(message, selected.chat_id)) continue;
+      if (!(message instanceof Api.Message)) {
+        last = messageId;
+      } else {
+        const media = await readMedia(message);
+        if (!owns(db, claim)) break;
+        if (!media) last = message.id;
+        else {
+          if (!sourceActive()) break;
+          rememberSourcePost(db, selected, message, media.mediaId, claim.row.generation, relay.relay_revision);
+          if (!await consume(message, media)) break;
+          acceptSnapshot(message, media.mediaId);
+          last = message.id;
+        }
+      }
+      if (last > selected.last_message_id) db.prepare(`UPDATE telegram_personal_sources SET last_message_id=MAX(last_message_id,?)
+        WHERE chat_id=? AND selected=1 AND joined=1 AND EXISTS(SELECT 1 FROM telegram_personal_account WHERE id='primary' AND generation=? AND lease_id=?)`)
+        .run(last, selected.chat_id, claim.row.generation, claim.leaseId);
+    }
     // Re-read only posts already observed after this source was selected. A
     // bounded oldest-checked rotation also finds late captions and same-second
     // caption/entity edits, without scanning channel history or replaying media.
@@ -1926,34 +2025,6 @@ export async function pollTelegramAccountOnce() {
           if (await consume(message, media, true)) acceptSnapshot(message, media.mediaId);
         }
       }
-    }
-    const iterator = client.iterMessages(peer.input, { minId: selected.last_message_id, reverse: true, limit: 20 })[Symbol.asyncIterator]();
-    let last = selected.last_message_id;
-    for (;;) {
-      if (Date.now() >= pollDeadline) break;
-      renew(db, claim);
-      const next = await bounded(client, iterator.next(), remaining());
-      if (next.done) break;
-      const message = next.value, messageId = message.id;
-      if (!Number.isSafeInteger(messageId) || messageId <= last) continue;
-      if (message instanceof Api.Message && !inSourceChannel(message, selected.chat_id)) continue;
-      if (!(message instanceof Api.Message)) {
-        last = messageId;
-      } else {
-        const media = await readMedia(message);
-        if (!owns(db, claim)) break;
-        if (!media) last = message.id;
-        else {
-          if (!sourceActive()) break;
-          rememberSourcePost(db, selected, message, media.mediaId, claim.row.generation, relay.relay_revision);
-          if (!await consume(message, media)) break;
-          acceptSnapshot(message, media.mediaId);
-          last = message.id;
-        }
-      }
-      if (last > selected.last_message_id) db.prepare(`UPDATE telegram_personal_sources SET last_message_id=MAX(last_message_id,?)
-        WHERE chat_id=? AND selected=1 AND joined=1 AND EXISTS(SELECT 1 FROM telegram_personal_account WHERE id='primary' AND generation=? AND lease_id=?)`)
-        .run(last, selected.chat_id, claim.row.generation, claim.leaseId);
     }
     renew(db, claim);
     saveSession(db, claim, client);

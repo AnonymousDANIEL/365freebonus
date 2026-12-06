@@ -25,3 +25,13 @@ export type PublicWithdrawalFeed = {
   restrictedSources?: number;
   lastAttemptAt?: number;
 };
+
+export type AdminWithdrawalSource = {
+  brandId: string;
+  brandName: string;
+  brandUrl: string;
+  customUrl: string | null;
+  status: "pending" | "checking" | "ok" | "empty" | "unsupported" | "restricted" | "failed";
+  checkedAt: number | null;
+  recordCount: number;
+};

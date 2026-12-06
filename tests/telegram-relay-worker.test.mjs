@@ -41,6 +41,16 @@ exports.telegramRequest = async (token, method, parameters = {}, upload) => {
   }
   throw new Error('Unexpected relay transport method: '+method);
 };
+exports.relayAlbumUsesDocuments = media => media.some(m=>m.kind==='video' && m.mime!=='video/mp4');
+exports.telegramRelayAlbumRequest = async (token,chatId,media) => {
+  const parameters={chat_id:chatId,media:media.map(m=>({...m,readBytes:undefined,bytes:m.readBytes()}))};
+  exports.calls.push({token,method:'sendMediaGroup',parameters});
+  if(exports.onRequest){const overridden=await exports.onRequest('sendMediaGroup',parameters);if(overridden!==undefined)return overridden;}
+  const docs=exports.relayAlbumUsesDocuments(media);
+  return {ok:true,result:media.map((m,i)=>({message_id:20000+exports.calls.length*10+i,media_group_id:'target-album',
+    chat:{id:chatId},...(m.caption?{caption:m.caption,caption_entities:m.entities}:{}),
+    [docs?'document':m.kind]:(!docs && m.kind==='photo')?[{file_id:'new-photo'}]:{file_id:'new-file'}}))};
+};
 exports.telegramRelayUpdates = async (token, offset) => {
   exports.polls.push({token,offset});
   if (exports.onPoll) return await exports.onPoll(token,offset);
@@ -291,8 +301,10 @@ test('different captioned photos in one album both send while the same photo ech
   const echo=photo(3,{chat:{id:source-1,type:'supergroup'},caption:'Offer 1\nhttps://another.example/signup',photo:first.message.photo});
   await poll(now,[first,albumOther,echo]);
   assert.equal(jobs().length,2);
-  await deliver();await deliver(now+3000);assert.equal(sends().length,2);
-  assert.equal(sends()[0].parameters.caption,sends()[1].parameters.caption);
+  await deliver();await deliver(now+3000);
+  const groups=telegram.calls.filter(c=>c.method==='sendMediaGroup');
+  assert.equal(groups.length,1);assert.equal(sends().length,0);
+  assert.equal(groups[0].parameters.media[0].caption,groups[0].parameters.media[1].caption);
 });
 
 for(const kind of ['photo','video','animation'])test(`the same caption on two different selected ${kind} attachments does not suppress either media`,async()=>{
@@ -903,15 +915,38 @@ test('an edit that still changes custom emoji records the result once without an
 
 test('an edit rate limit delays other sends but never repeats the same caption edit',async()=>{
   await sentEmojiMismatch();await poll(now+1000,[photo(2)]);
-  telegram.editReplies.push({ok:false,code:429,retryAfter:120});await deliver(now+4000);
+  telegram.editReplies.push({ok:false,code:429,retryAfter:120});await relay.deliverTelegramRelayOnce(decrypt,()=>now+4000,'captions');
   assert.equal(jobs()[0].caption_edit_outcome,'rejected');assert.equal(edits().length,1);
   assert.ok(state().next_send_at>=now+124000);
   await deliver(now+123999);assert.equal(sends().length,1);assert.equal(edits().length,1);
   assert.equal(personalEdit.calls.length,0);
   await poll(now+124000,[]);await deliver(now+124000);
-  assert.equal(personalEdit.calls.length,1);assert.equal(sends().length,1);
-  await deliver(now+127000);assert.equal(personalEdit.recheckCalls.length,1);assert.equal(sends().length,1);
+  assert.equal(personalEdit.calls.length,0);assert.equal(sends().length,2);
+  await deliver(now+127000);assert.equal(personalEdit.calls.length,1);assert.equal(sends().length,2);
   await deliver(now+130000);assert.equal(sends().length,2);assert.equal(edits().length,1);
+});
+
+test('media flood limits also postpone Bot caption edits across worker lanes',async()=>{
+  await sentEmojiMismatch();
+  await poll(now+1000,[photo(2)]);
+  telegram.sends.push({ok:false,code:429,retryAfter:90});
+  await relay.deliverTelegramRelayOnce(decrypt,()=>now+4000,'media');
+  assert.ok(state().next_caption_at>=now+94000);
+  await relay.deliverTelegramRelayOnce(decrypt,()=>now+5000,'captions');
+  assert.equal(edits().length,0);assert.equal(jobs()[1].status,'pending');
+  await poll(now+94001);
+  await relay.deliverTelegramRelayOnce(decrypt,()=>now+94001,'captions');
+  assert.equal(edits().length,1);
+});
+
+test('a waiting Bot caption edit can use the gap between uploads while more new media are due',async()=>{
+  await sentEmojiMismatch();await poll(now+1000,[photo(2),photo(3)]);
+  await deliver(now+4000);
+  assert.equal(sends().length,2);assert.equal(jobs()[2].status,'pending');
+  await relay.deliverTelegramRelayOnce(decrypt,()=>now+4500,'captions');
+  assert.equal(edits().length,1);
+  await relay.deliverTelegramRelayOnce(decrypt,()=>now+7000,'media');
+  assert.equal(sends().length,3);
 });
 
 for(const code of [401,403])test(`caption edit permission failure ${code} invalidates readiness without retrying its edit`,async()=>{
@@ -925,15 +960,16 @@ for(const code of [401,403])test(`caption edit permission failure ${code} invali
   assert.equal(personalEdit.calls.length,1);assert.equal(edits().length,1);assert.equal(sends().length,1);
 });
 
-test('concurrent delivery ticks share the caption edit lease and cannot edit or send twice',async()=>{
+test('an in-flight Bot caption edit cannot be duplicated while another post publishes',async()=>{
   await sentEmojiMismatch();await poll(now+1000,[photo(2)]);
   telegram.editReplies.push(async parameters=>{
-    await relay.deliverTelegramRelayOnce(decrypt,()=>now+4001);
+    await relay.deliverTelegramRelayOnce(decrypt,()=>now+4001,'media');
+    await relay.deliverTelegramRelayOnce(decrypt,()=>now+4001,'captions');
     return ok({message_id:parameters.message_id,chat:{id:parameters.chat_id,type:'supergroup'},caption:parameters.caption,
       caption_entities:parameters.caption_entities,reply_markup:parameters.reply_markup});
   });
-  await deliver(now+4000);
-  assert.equal(edits().length,1);assert.equal(sends().length,1);assert.equal(jobs()[0].caption_edit_outcome,'preserved');
+  await relay.deliverTelegramRelayOnce(decrypt,()=>now+4000,'captions');
+  assert.equal(edits().length,1);assert.equal(sends().length,2);assert.equal(jobs()[0].caption_edit_outcome,'preserved');
 });
 
 test('an expired in-flight edit lease becomes uncertain and is not reissued after process restart',async()=>{
@@ -1046,7 +1082,7 @@ test('a legacy blocked caption requires a leased read-only recheck before one st
     assert.deepEqual(input,{targetChatId:target,relayRevision:'relay-revision',messageId:88770,
       caption:original.rewritten,captionEntities:original.expectedEntities});
     const job=jobs()[0];assert.equal(job.caption_edit_outcome,'account_rechecking');
-    assert.ok(job.lease_until>now+8000);assert.equal(state().send_lease_id,job.lease_id);assert.equal(job.caption_edit_recheck_count,1);
+    assert.ok(job.lease_until>now+8000);assert.equal(state().caption_lease_id,job.lease_id);assert.equal(job.caption_edit_recheck_count,1);
     await relay.deliverTelegramRelayOnce(decrypt,()=>now+8001);
     assert.equal(personalEdit.calls.length,0);
     return {state:'ok',attempted:false,outcome:'ready',reason:'ready_to_edit'};
@@ -1083,7 +1119,7 @@ test('legacy recheck busy waits follow the account deadline and leave unrelated 
     {state:'ok',attempted:false,outcome:'ready',reason:'ready_to_edit'});
   personalEdit.results.push({state:'ok',attempted:true,outcome:'preserved'});
   await deliver(now+8000);assert.equal(jobs()[0].caption_edit_outcome,'account_recheck_waiting_1');
-  assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_send_at,now+11000);assert.equal(jobs()[0].caption_edit_recheck_count,1);
+  assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_caption_at,now+11000);assert.equal(jobs()[0].caption_edit_recheck_count,1);
   await poll(now+9000,[photo(2)]);await deliver(now+11000);assert.equal(sends().length,2);
   closeDatabase();for(let at=now+16000;at<now+68000;at+=5000)await deliver(at);
   assert.equal(personalEdit.recheckCalls.length,1);assert.equal(personalEdit.calls.length,0);assert.equal(jobs()[0].caption_edit_recheck_count,1);
@@ -1221,7 +1257,7 @@ test('busy and backoff preflight waits are persisted without duplicate media and
     {state:'backoff',attempted:false,outcome:'unavailable'},
     {state:'ok',attempted:true,outcome:'preserved'});
   await deliver(now+8000);assert.equal(jobs()[0].caption_edit_outcome,'account_waiting_1');
-  assert.equal(state().next_send_at,now+11000);assert.equal(jobs()[0].next_attempt_at,now+13000);
+  assert.equal(state().next_caption_at,now+11000);assert.equal(jobs()[0].next_attempt_at,now+13000);
   closeDatabase();await deliver(now+12999);assert.equal(personalEdit.calls.length,1);
   await deliver(now+13000);assert.equal(jobs()[0].caption_edit_outcome,'account_waiting_2');
   await deliver(now+17999);assert.equal(personalEdit.calls.length,2);
@@ -1237,7 +1273,7 @@ test('a sixty second account lease defers preflight without consuming bounded wa
     {state:'ok',attempted:true,outcome:'preserved'});
   await deliver(now+8000);
   assert.equal(jobs()[0].caption_edit_outcome,'account_waiting_1');
-  assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_send_at,now+11000);
+  assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_caption_at,now+11000);
   closeDatabase();
   for(let at=now+13000;at<now+68000;at+=5000)await deliver(at);
   assert.equal(personalEdit.calls.length,1);assert.equal(jobs()[0].caption_edit_outcome,'account_waiting_1');
@@ -1253,7 +1289,7 @@ test('a deferred account repair leaves the ordinary media queue free after the g
   await botEditStillChanged();
   personalEdit.results.push({state:'backoff',attempted:false,outcome:'unavailable',retryAt:now+68000});
   await deliver(now+8000);await poll(now+9000,[photo(2)]);
-  assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_send_at,now+11000);
+  assert.equal(jobs()[0].next_attempt_at,now+68000);assert.equal(state().next_caption_at,now+11000);
   await deliver(now+11000);
   assert.equal(sends().length,2);assert.equal(Buffer.from(sends()[1].upload.bytes).toString(),'photo-2');
   assert.equal(personalEdit.calls.length,1);assert.equal(edits().length,1);
@@ -1385,13 +1421,17 @@ test('configuration changed during an attempted account edit leaves an uncertain
   await deliver(now+12000);assert.equal(personalEdit.calls.length,1);assert.equal(sends().length,1);
 });
 
-test('the personal fallback owns the global delivery lease and prevents overlapping edits or sends',async()=>{
-  await botEditStillChanged();await poll(now+5000,[photo(2)]);
+test('a personal caption repair holds only the caption lease while another new post can publish',async()=>{
+  await botEditStillChanged();let checked=false;
   personalEdit.results.push(async()=>{
-    await relay.deliverTelegramRelayOnce(decrypt,()=>now+8001);
+    await poll(now+8001,[photo(2)]);
+    await relay.deliverTelegramRelayOnce(decrypt,()=>now+8001,"media");
+    assert.equal(sends().length,2);assert.ok(state().caption_lease_until>now+8001);
+    await relay.deliverTelegramRelayOnce(decrypt,()=>now+8001,"captions");
+    assert.equal(personalEdit.calls.length,1);checked=true;
     return {state:'ok',attempted:true,outcome:'preserved'};
   });
-  await deliver(now+8000);assert.equal(personalEdit.calls.length,1);assert.equal(sends().length,1);assert.equal(edits().length,1);
+  await deliver(now+8000);assert.equal(checked,true);assert.equal(edits().length,1);
   assert.equal(jobs()[0].caption_edit_outcome,'account_preserved');
 });
 
@@ -1844,8 +1884,9 @@ test('different personal photos sharing one caption and album both forward while
   assert.equal(await relay.enqueuePersonalRelayMedia({...first,sourceMediaId:'changed-source-id',bytes:Buffer.from('changed-source-bytes')}),true);
   assert.equal(jobs().length,2);
   await deliver(now);await deliver(now+3000);
-  assert.equal(sends().length,2);assert.ok(jobs().every(job=>job.status==='sent'));
-  assert.equal(sends()[0].parameters.caption,sends()[1].parameters.caption);
+  const groups=telegram.calls.filter(c=>c.method==='sendMediaGroup');
+  assert.equal(groups.length,1);assert.ok(jobs().every(job=>job.status==='sent'));assert.equal(sends().length,0);
+  assert.equal(groups[0].parameters.media[0].caption,groups[0].parameters.media[1].caption);
 });
 
 test('a personal album still skips repeated photo content even under a different media ID and caption',async t=>{
@@ -1997,7 +2038,7 @@ test('v19 upgrade retains sent history and identities while retiring queued medi
   const settingsBefore={...db.prepare("SELECT * FROM telegram_promotion_settings WHERE id='primary'").get()};
   const stateBefore={...db.prepare("SELECT * FROM telegram_relay_state WHERE id='primary'").get()};
   const vaultBefore={...db.prepare("SELECT * FROM notes_vault_settings WHERE id='primary'").get()};
-  const columns=db.prepare('PRAGMA table_info(telegram_relay_outbox)').all().map(row=>row.name).filter(name=>!name.startsWith('caption_watch_')&&!['mime_type','caption_entities','caption_edit_attempted_at','caption_edit_outcome','caption_edit_recheck_count','source_version','source_content_hash','caption_metadata_recovery_count','source_selected_at'].includes(name));
+  const columns=db.prepare('PRAGMA table_info(telegram_relay_outbox)').all().map(row=>row.name).filter(name=>!name.startsWith('caption_watch_')&&!['album_source_ids','mime_type','caption_entities','caption_edit_attempted_at','caption_edit_outcome','caption_edit_recheck_count','source_version','source_content_hash','caption_metadata_recovery_count','source_selected_at'].includes(name));
   restoreLegacyMediaKeys(db);
   db.exec(`BEGIN IMMEDIATE;
     CREATE TABLE telegram_relay_outbox_v19 (
@@ -2610,6 +2651,26 @@ test('overlapping caption windows let B proceed after A fails and check each cop
   assert.equal(sends().length,2);assert.equal(jobs().filter(job=>job.status==='sent').length,2);
 });
 
+test('new arrivals publish during an unfinished source read and while sixty-minute windows remain active',async t=>{
+  const [a]=await readySerialCycle(t);
+  await relay.enqueuePersonalRelayMedia(accountPhoto({sourceMessageId:2003,sourceMediaId:'photo-c',bytes:Buffer.from('photo-c')}));
+  await deliver(now+8000);
+  assert.equal(sends().length,3);assert.equal(personalEdit.freshCalls.length,0);
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  personalEdit.freshResults.push(async()=>{entered.resolve();return resume.promise;});
+  const checking=relay.deliverTelegramRelayOnce(decrypt,()=>now+12000,'captions');
+  await entered.promise;
+  try {
+    await relay.enqueuePersonalRelayMedia(accountPhoto({sourceMessageId:2004,sourceMediaId:'video-d',mediaKind:'video',mimeType:'video/mp4',bytes:Buffer.from('video-d')}));
+    await relay.deliverTelegramRelayOnce(decrypt,()=>now+12001,'media');
+    assert.equal(sends().length,4);assert.equal(sends().at(-1).method,'sendVideo');
+    assert.ok(captionWindows().some(w=>w.outbox_id===a.id&&w.status==='active'));
+    assert.equal(personalEdit.watchCalls.length,0);
+  } finally {
+    resume.resolve({state:'waiting',reason:'source_invalid'});await checking;
+  }
+});
+
 test('an item lease defers only A while the free account checks B without replaying media',async t=>{
   const [a,b]=await readySerialCycle(t),until=now+120000;
   getSqlite().prepare("UPDATE telegram_relay_outbox SET lease_id='other-caption-worker',lease_until=? WHERE id=?").run(until,a.id);
@@ -2765,4 +2826,85 @@ test('live observations cannot revive unverified pending media or uncertain requ
   assert.deepEqual(jobs().map(job => [job.status, job.source_selected_at]), [['cancelled', 0], ['unknown', 0]]);
   assert.equal(sends().length, 0);
   assert.equal(edits().length, 0);
+});
+
+
+function mixedAlbum() {
+  const scope={sourceChatId:source,mediaGroupId:'12345678901',albumSourceMessageIds:[2001,2002],
+    accountGeneration:'account-generation',sourceSelectedAt:now-5000,relayRevision:'relay-revision'};
+  const first=accountPhoto({...scope});
+  const second=accountPhoto({...scope,sourceMessageId:2002,mediaKind:'video',sourceMediaId:'video-two',
+    bytes:Buffer.from('video-two'),mimeType:'video/mp4',caption:''});
+  return {scope,first,second};
+}
+test('a proven mixed album waits for its manifest to be prepared, then sends exactly once in source order across a restart', async t=>{
+  await configureAccount(t);
+  const {scope,first,second}=mixedAlbum();
+  assert.equal(await relay.enqueuePersonalRelayMedia(second),true);
+  await deliver();assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,0);assert.equal(sends().length,0);
+  closeDatabase();
+  assert.equal(await relay.enqueuePersonalRelayMedia(first),true);
+  await deliver(now+1000);assert.equal(sends().length,0);
+  assert.equal(relay.finishPersonalRelayAlbum(scope),true);
+  await deliver(now+1000);
+  const groups=telegram.calls.filter(c=>c.method==='sendMediaGroup');assert.equal(groups.length,1);
+  assert.deepEqual(groups[0].parameters.media.map(m=>m.kind),['photo','video']);
+  assert.deepEqual(groups[0].parameters.media.map(m=>m.bytes.toString()),['personal-photo-one','video-two']);
+  const rows=jobs().sort((a,b)=>a.source_message_id-b.source_message_id);
+  assert.ok(rows.every(r=>r.status==='sent' && r.media_bytes===null));assert.ok(rows[0].message_id<rows[1].message_id);
+  assert.equal(rows[1].caption,'');assert.equal(rows[1].last_error,'');assert.match(rows[0].last_error,/按钮/);
+  assert.equal(relay.finishPersonalRelayAlbum(scope),true);await deliver(now+4000);
+  assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,1);assert.equal(sends().length,0);
+});
+test('an ambiguous or wrongly mapped album reply never automatically resends any member',async t=>{
+  await configureAccount(t);const {scope,first,second}=mixedAlbum();
+  await relay.enqueuePersonalRelayMedia(first);await relay.enqueuePersonalRelayMedia(second);
+  relay.finishPersonalRelayAlbum(scope);
+  telegram.onRequest=async method=>method==='sendMediaGroup'?{ok:true,result:[{chat:{id:target},message_id:501,media_group_id:'x',photo:[{}]}]}:undefined;
+  await deliver();await deliver(now+5000);
+  assert.ok(jobs().every(r=>r.status==='unknown' && r.message_id===null));
+  assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,1);assert.equal(sends().length,0);
+});
+test('album Telegram rate limit retries the group together, and respects deselection during backoff',async t=>{
+  await configureAccount(t);const {scope,first,second}=mixedAlbum();
+  await relay.enqueuePersonalRelayMedia(first);await relay.enqueuePersonalRelayMedia(second);relay.finishPersonalRelayAlbum(scope);
+  telegram.onRequest=async method=>method==='sendMediaGroup'?{ok:false,code:429,retryAfter:20}:undefined;
+  await deliver();assert.ok(jobs().every(r=>r.status==='pending' && r.next_attempt_at>=now+20000));
+  await deliver(now+4000);assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,1);
+  accountSource(source,{selected:0});await deliver(now+21000);
+  assert.ok(jobs().every(r=>r.status==='cancelled'&&r.media_bytes===null));assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,1);
+});
+
+test('a missing or daily-deduplicated album member prevents publication of the remaining attachments',async t=>{
+  await configureAccount(t);
+  const {scope,first,second}=mixedAlbum();
+  await relay.enqueuePersonalRelayMedia(accountPhoto({sourceMessageId:1999,sourceMediaId:second.sourceMediaId,bytes:second.bytes,mediaKind:'video'}));
+  await deliver();assert.equal(sends().length,1);
+  await relay.enqueuePersonalRelayMedia(first);await relay.enqueuePersonalRelayMedia(second);
+  assert.equal(relay.finishPersonalRelayAlbum(scope),true);
+  await deliver(now+3000);
+  assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,0);
+  assert.equal(sends().length,1);assert.equal(jobs().find(r=>r.source_message_id===2001).status,'failed');
+});
+test('removing a staged member after finalization cannot send a captioned singleton',async t=>{
+  await configureAccount(t);const {scope,first,second}=mixedAlbum();
+  await relay.enqueuePersonalRelayMedia(first);await relay.enqueuePersonalRelayMedia(second);relay.finishPersonalRelayAlbum(scope);
+  getSqlite().prepare("UPDATE telegram_relay_outbox SET status='cancelled',media_bytes=NULL WHERE source_message_id=?").run(second.sourceMessageId);
+  await deliver();assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,0);assert.equal(sends().length,0);
+  assert.equal(jobs().find(r=>r.source_message_id===2001).status,'failed');
+});
+test('source caption edits apply to the original album target IDs without submitting more media', async t=>{
+  await configureAccount(t);const {scope,first,second}=mixedAlbum();
+  await relay.enqueuePersonalRelayMedia(first);await relay.enqueuePersonalRelayMedia(second);relay.finishPersonalRelayAlbum(scope);
+  await deliver();
+  const original=jobs().find(r=>r.source_message_id===second.sourceMessageId);
+  const observed={...second,caption:'New video caption',origin:'account'};
+  assert.equal(relay.observeRelaySourceCaption(observed),true);
+  personalEdit.results.push({state:'ok',attempted:true,outcome:'preserved'});
+  await deliver(now+4000);
+  assert.equal(jobs().find(r=>r.id===original.id).caption,'New video caption');
+  assert.equal(jobs().find(r=>r.id===original.id).caption_edit_outcome,'album_buttons_due');
+  await deliver(now+8000);
+  assert.ok(edits().some(e=>e.parameters.message_id===original.message_id && e.parameters.caption==='New video caption'));
+  assert.equal(telegram.calls.filter(c=>c.method==='sendMediaGroup').length,1);assert.equal(sends().length,0);
 });

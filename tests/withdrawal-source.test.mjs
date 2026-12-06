@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,7 +7,8 @@ import test from "node:test";
 import ts from "typescript";
 
 const fixture = mkdtempSync(path.join(tmpdir(), "365-withdrawal-source-"));
-for (const name of ["withdrawal-source", "withdrawal-parser", "withdrawal-fetch"]) {
+symlinkSync(new URL("../node_modules", import.meta.url), path.join(fixture, "node_modules"), "dir");
+for (const name of ["withdrawal-source", "withdrawal-parser", "withdrawal-fetch", "withdrawal-page"]) {
   const source = readFileSync(new URL("../app/lib/" + name + ".ts", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
@@ -85,4 +86,66 @@ test("distinguishes a provider's explicit regional denial from an empty or unrec
   }
   const { read } = scenario([{ text: '<script>This Site is not Available in Your Country.</script>' }]);
   assert.equal(await read(home), null);
+});
+
+const table = `<section><h2>Live withdrawals</h2><table>
+  <thead><tr><th>Member</th><th>Amount (MYR)</th><th>Time</th><th>Type</th><th>Status</th></tr></thead><tbody>
+  <tr><td>private member</td><td>RM&nbsp;1,234.50</td><td><time datetime="2026-11-01T12:34:00+08:00">Noon</time></td><td>Withdrawal</td><td>Paid</td></tr>
+  <tr><td>another member</td><td>12.50</td><td>12:34</td><td>Withdrawal</td><td>Completed</td></tr>
+  <tr><td>a third member</td><td>12.50</td><td>12:34</td><td>Withdrawal</td><td>Completed</td></tr>
+  <tr><td>private member</td><td>800.00</td><td>12:56</td><td>Deposit</td><td>Completed</td></tr>
+  <tr><td>private member</td><td>900.00</td><td>12:57</td><td>Withdrawal</td><td>Pending</td></tr>
+  </tbody></table></section>`;
+
+test("reads only an explicitly labeled public table, filters other transaction types and preserves published times", async () => {
+  const deposits = table.replace("Live withdrawals", "Live deposits").replace("1,234.50", "2,345.00");
+  const { read, calls } = scenario([{ text: deposits + table }, { text: table }]);
+  const rows = await read(home);
+  assert.deepEqual(rows.map(r => [r.currency, r.amount, r.occurredAt]), [
+    ["MYR", "1234.50", Date.UTC(2026, 10, 1, 4, 34)], ["MYR", "12.50", null],
+  ]);
+  assert.doesNotMatch(JSON.stringify(rows), /member|800\.00|900\.00|2345\.00/);
+  assert.deepEqual(await read(home), rows);
+  assert.deepEqual(calls.map(([url]) => url), [home, home]);
+});
+
+test("never reads hidden tables, scripted demos, ambiguous tables, or generic transaction sections", async () => {
+  const unknown = [
+    table.replace("Live withdrawals", "Live transactions"), table.replace("Live withdrawals", "Simulated withdrawals"),
+    `<template>${table}</template>`, `<div hidden>${table}</div>`, `<div aria-hidden="true">${table}</div>`,
+    `<script>${JSON.stringify(table)}</script>`, table + table,
+    table.replace("<table>", "<table aria-label='Deposits'>"), html.replace('"DisplayLiveTx":1', '"DisplayLiveTx":0') + table,
+  ];
+  for (const text of unknown) {
+    const { read, calls } = scenario([{ text }]);
+    assert.equal(await read(home), null);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("requires a valid amount, unambiguous currency and consistent columns in a labeled table", async () => {
+  for (const text of [table.replace("RM&nbsp;", "USD "), table.replace("RM&nbsp;1,234.50", "RM1,23.45"),
+    table.replace("Amount (MYR)", "Amount"), table.replace("Amount (MYR)", "Projected amount (MYR)")]) {
+    const { read } = scenario([{ text }]);
+    await assert.rejects(read(home), /format could not be verified/);
+  }
+});
+
+test("a direct JSON feed supplies its own currency, filters deposits, and rejects ambiguous payloads", async () => {
+  const row = { id: "provider-ref-73", amount: "20.00", username: "private-value", type: "withdrawal" };
+  const json = data => ({ text: JSON.stringify(data), contentType: "application/json" });
+  const { read } = scenario([
+    json({ currency: "MYR", withdrawals: [row, { ...row, id: 11, type: "deposit", amount: "600" }], deposits: [row] }),
+    json({ currency: "MYR", withdrawals: [] }), json({ transactions: [row] }),
+    json({ currency: "MYR", withdrawals: [row], demo: true }), json({ withdrawals: [row] }),
+    json({ currency: "MYR", withdrawals: [row, { ...row, amount: "999" }] }),
+  ]);
+  const rows = await read(home);
+  assert.deepEqual(rows.map(({ currency, amount }) => [currency, amount]), [["MYR", "20.00"]]);
+  assert.doesNotMatch(JSON.stringify(rows), /provider-ref|private-value|600/);
+  assert.deepEqual(await read(home), []);
+  assert.equal(await read(home), null);
+  assert.equal(await read(home), null);
+  await assert.rejects(read(home));
+  await assert.rejects(read(home));
 });

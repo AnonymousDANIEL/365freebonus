@@ -1,5 +1,6 @@
 import { fetchWithdrawalSource } from "./withdrawal-fetch";
 import { discoverWalletWithdrawalSource, parseWalletWithdrawals } from "./withdrawal-parser";
+import { parsePublicWithdrawalPage } from "./withdrawal-page";
 import type { WithdrawalRecord } from "./withdrawal-types";
 
 const DISCOVERY_MS = 5 * 60_000;
@@ -47,8 +48,7 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
         report?.(page.hostname, "source fetch failed");
         throw error;
       });
-      if (new URL(home.url).origin !== page.origin ||
-        !["text/html", "application/xhtml+xml"].includes(home.contentType)) {
+      if (new URL(home.url).origin !== page.origin) {
         report?.(page.hostname, "unsupported source document");
         return null;
       }
@@ -56,10 +56,15 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
         report?.(page.hostname, "provider restricts this region");
         throw new WithdrawalRegionRestrictedError("Withdrawal source restricts this region");
       }
-      const detected = discoverWalletWithdrawalSource(home.text);
+      const html = ["text/html", "application/xhtml+xml"].includes(home.contentType);
+      const detected = html ? discoverWalletWithdrawalSource(home.text) : null;
       if (!detected) {
-        report?.(page.hostname, "public withdrawal widget not found");
-        return null;
+        // Wallet configuration controls whether its live feed is enabled. Do not reinterpret its page as a generic table.
+        const rows = html && home.text.includes("cdn.vefrop.com/mobile/wallet/app.js")
+          ? null : parsePublicWithdrawalPage(home.text, home.contentType);
+        if (rows === null) report?.(page.hostname, "public withdrawals not found");
+        else report?.(page.hostname, rows.length ? "withdrawals available" : "verified empty");
+        return rows;
       }
       // Keep only public widget metadata. The full provider page can exceed a megabyte.
       widget = { ...detected, origin: page.origin, expiresAt: now() + DISCOVERY_MS };

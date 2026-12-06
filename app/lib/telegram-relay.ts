@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { getSqlite } from "./sqlite";
-import { telegramRequest } from "./telegram-bot";
+import { telegramRequest, telegramRelayAlbumRequest, relayAlbumUsesDocuments } from "./telegram-bot";
 import { inspectRelayDelivery, isGeneratedGameTipsCaption, normalizeRelayCaptionEntities, prepareRelayMessage, relayKeyboard, type RelayCaptionEntity } from "./telegram-relay-content";
 import { relayMediaIdentity, relayMediaMaxBytes } from "./telegram-relay-media";
 import { relayCaptionWatchStatus, safeCaptionWatchReason, captionWatchReasonMessage } from "./telegram-caption-watch-status";
@@ -14,6 +14,7 @@ type RelaySettings = { relay_enabled: number; relay_chat_id: string; relay_start
 type RelayState = {
   revision: string; bot_id: number; next_offset: number; last_polled_at: number; next_poll_at: number;
   poll_lease_id: string; poll_lease_until: number; send_lease_id: string; send_lease_until: number; next_send_at: number;
+  caption_lease_id: string; caption_lease_until: number; next_caption_at: number;
   target_chat_id: number; target_verified_at: number; ready_until: number; skipped_count: number; last_error: string;
   bot_updates_drained_at: number; bot_updates_gap: number;
 };
@@ -33,6 +34,15 @@ type RelayJob = {
 };
 type SendClaim = { settings: RelaySettings; targetChatId: number; job: RelayJob };
 type CaptionEditClaim = SendClaim;
+type DispatchJob = RelayJob & { album_source_ids: string; byte_length: number; next_attempt_at: number };
+type DispatchClaim = Omit<SendClaim, "job"> & { job: DispatchJob };
+const dispatchColumns = `id,status,source_chat_id,source_message_id,media_group_id,fingerprint,revision,media_kind,
+  file_id,file_unique_id,caption,has_spoiler,attempts,lease_id,lease_until,origin,account_generation,source_selected_at,
+  queued_at,NULL AS media_bytes,content_hash,visual_hash,media_prepared,mime_type,caption_entities,message_id,sent_at,
+  last_error,caption_edit_attempted_at,caption_edit_outcome,caption_edit_recheck_count,caption_metadata_recovery_count,
+  source_version,source_content_hash,caption_watch_checked_at,caption_watch_next_at,caption_watch_outcome,
+  caption_watch_last_error,caption_watch_edit_attempted_at,caption_watch_source_version,album_source_ids,next_attempt_at,
+  COALESCE(length(media_bytes),0) AS byte_length`;
 const LEASE_MS = 60_000;
 const VERIFY_MS = 60_000;
 const TRANSIENT_VERIFY_RETRY_MS = 10_000;
@@ -40,6 +50,10 @@ const WORKER_TICK_MS = 1000;
 const TARGET_CHECK_MS = 50_000;
 const SEND_MS = 3_000;
 const MAX_ATTEMPTS = 5;
+const STAGED_ALBUM = Number.MAX_SAFE_INTEGER;
+const ALBUM_LEASE_MS = 180_000;
+const MAX_ALBUM_BYTES = 10 * 50 * 1024 * 1024;
+const ALBUM_ERROR = "相册成员、格式或文案无法完整发送，已停止转发此相册。";
 const QUEUE_MAX_BYTES = 64 * 1024 * 1024;
 const UNCERTAIN = "Telegram 未确认图片转发的发送结果，已停止自动重试以避免重复。";
 const TOKEN_ERROR = "无法使用品牌机器人凭据，请重新填写 @FreeBonus365Bot 的 Token。";
@@ -213,10 +227,10 @@ function recordSourceCaption(db: DatabaseSync, input: RelaySourceCaptionInput): 
     return true;
   }
   const content = prepareRelayMessage({ chat: { id: input.sourceChatId, type: "channel" }, message_id: input.sourceMessageId,
-    date: input.sourceDate, caption: input.caption, caption_entities: input.captionEntities,
+    date: input.sourceDate, media_group_id: known.media_group_id || undefined, caption: input.caption, caption_entities: input.captionEntities,
     [input.mediaKind]: input.mediaKind === "photo" ? [{ file_id: sourceId, file_unique_id: sourceId, width: 1, height: 1 }]
       : { file_id: sourceId, file_unique_id: sourceId } },
-    { botId: runtime.bot_id, targetChatId: runtime.target_chat_id, startedAt: current.relay_started_at });
+    { botId: runtime.bot_id, targetChatId: runtime.target_chat_id, startedAt: current.relay_started_at, allowUncaptionedAlbumMember: Boolean(known.media_group_id) });
   const invalidContent = !content || content.captionTruncated || content.customEmojiLost
     || Number(input.expectedCustomEmojiCount || 0) > content.captionEntities.filter(entity => entity.type === "custom_emoji").length;
   const entities = JSON.stringify(content?.captionEntities || []);
@@ -254,9 +268,47 @@ function recordSourceCaption(db: DatabaseSync, input: RelaySourceCaptionInput): 
   return true;
 }
 
+type RelayAlbumScope = {
+  sourceChatId: number; mediaGroupId: string; accountGeneration: string; sourceSelectedAt: number; relayRevision: string;
+};
+const albumScope = "source_chat_id=? AND media_group_id=? AND account_generation=? AND source_selected_at=? AND revision=? AND origin='account'";
+function albumArgs(input: RelayAlbumScope) {
+  return [input.sourceChatId, input.mediaGroupId, input.accountGeneration, input.sourceSelectedAt, input.relayRevision] as const;
+}
+function validAlbumIds(ids: readonly number[]) {
+  return ids.length >= 2 && ids.length <= 10 && ids.every((id, index) => Number.isSafeInteger(id) && id > 0 && (!index || id > ids[index - 1]));
+}
+export function discardPersonalRelayAlbum(input: RelayAlbumScope) {
+  if (!input.mediaGroupId) return;
+  getSqlite().prepare(`UPDATE telegram_relay_outbox SET status='cancelled',media_bytes=NULL,last_error=? WHERE ${albumScope}
+    AND status='pending' AND next_attempt_at=?`).run(ALBUM_ERROR, ...albumArgs(input), STAGED_ALBUM);
+}
+/** Only the source reader that has checked every member can release a staged album. */
+export function finishPersonalRelayAlbum(input: RelayAlbumScope & { albumSourceMessageIds: readonly number[] }): boolean {
+  if (!input.mediaGroupId || !validAlbumIds(input.albumSourceMessageIds)) return false;
+  const db = getSqlite();
+  return transaction(db, () => {
+    const current = settings(db);
+    if (!enabled(current) || current.relay_revision !== input.relayRevision ||
+      !accountAllowed(db, input.sourceChatId, input.accountGeneration, input.sourceSelectedAt)) return false;
+    const rows = db.prepare(`SELECT source_message_id,status,next_attempt_at,caption,source_content_hash,album_source_ids FROM telegram_relay_outbox
+      WHERE ${albumScope} ORDER BY source_message_id`).all(...albumArgs(input)) as Pick<DispatchJob, "source_message_id" | "status" | "caption" | "source_content_hash" | "next_attempt_at" | "album_source_ids">[];
+    const staged = rows.filter(row => row.status === "pending" && row.next_attempt_at === STAGED_ALBUM);
+    if (!staged.length) return true;
+    // Even if daily dedupe, deletion or a protected item removed only one attachment, do not publish a partial album.
+    const expected = JSON.stringify(input.albumSourceMessageIds);
+    const failed = rows.length !== input.albumSourceMessageIds.length || rows.some((row, i) =>
+      row.source_message_id !== input.albumSourceMessageIds[i] || row.album_source_ids !== expected ||
+      row.status !== "pending" || row.source_content_hash.startsWith("invalid:")) || !staged.some(row => row.caption.trim());
+    const complete = db.prepare(`UPDATE telegram_relay_outbox SET status=?,next_attempt_at=?,last_error=?,
+      media_bytes=CASE WHEN ? THEN NULL ELSE media_bytes END WHERE ${albumScope} AND status='pending' AND next_attempt_at=?`);
+    complete.run(failed ? "failed" : "pending", Date.now(), failed ? ALBUM_ERROR : "", Number(failed), ...albumArgs(input), STAGED_ALBUM);
+    return true;
+  });
+}
 /** User-account media is uploaded as bytes, never as a Bot API file_id. */
 export async function enqueuePersonalRelayMedia(input: {
-  sourceChatId: number; sourceMessageId: number; sourceDate: number; mediaGroupId: string; caption: string; captionEntities: unknown;
+  sourceChatId: number; sourceMessageId: number; sourceDate: number; mediaGroupId: string; albumSourceMessageIds?: readonly number[]; caption: string; captionEntities: unknown;
   mediaKind: "photo" | "animation" | "video"; bytes: Buffer; hasSpoiler: boolean; sourceMediaId: string; mimeType?: string; expectedCustomEmojiCount?: number;
   accountGeneration: string; sourceSelectedAt: number; relayRevision: string;
 }): Promise<boolean> {
@@ -267,6 +319,9 @@ export async function enqueuePersonalRelayMedia(input: {
   if (runtime.ready_until <= Date.now() || runtime.revision !== current.relay_revision || runtime.target_chat_id >= 0) return false;
   if (input.sourceChatId === runtime.target_chat_id || !Number.isSafeInteger(input.sourceDate)
     || input.sourceDate < Math.floor(Math.max(input.sourceSelectedAt, current.relay_started_at) / 1000)) return true;
+  const album = input.albumSourceMessageIds !== undefined;
+  if (album && (!input.mediaGroupId || !validAlbumIds(input.albumSourceMessageIds!) ||
+    !input.albumSourceMessageIds!.includes(input.sourceMessageId) || !["photo", "video"].includes(input.mediaKind))) return false;
   const previousSource = db.prepare("SELECT file_unique_id,media_kind FROM telegram_relay_outbox WHERE source_chat_id=? AND source_message_id=?")
     .get(input.sourceChatId, input.sourceMessageId) as { file_unique_id: string; media_kind: string } | undefined;
   if (previousSource) {
@@ -281,7 +336,7 @@ export async function enqueuePersonalRelayMedia(input: {
     [input.mediaKind]: input.mediaKind === "photo"
       ? [{ file_id: sourceId, file_unique_id: sourceId, width: 1, height: 1 }]
       : { file_id: sourceId, file_unique_id: sourceId },
-  }, { botId: runtime.bot_id, targetChatId: runtime.target_chat_id, startedAt: current.relay_started_at });
+  }, { botId: runtime.bot_id, targetChatId: runtime.target_chat_id, startedAt: current.relay_started_at, allowUncaptionedAlbumMember: album });
   if (!content) return true;
   const expectedCustom = Number.isSafeInteger(input.expectedCustomEmojiCount) && Number(input.expectedCustomEmojiCount) >= 0 ? Number(input.expectedCustomEmojiCount) : 0;
   const droppedCustom = content.customEmojiLost || expectedCustom > content.captionEntities.filter(entity => entity.type === "custom_emoji").length;
@@ -301,16 +356,27 @@ export async function enqueuePersonalRelayMedia(input: {
       .get(input.sourceChatId, input.sourceMessageId);
     if (duplicate || exists) { db.prepare("UPDATE telegram_relay_state SET skipped_count=skipped_count+1 WHERE id='primary'").run(); return true; }
     const queue = db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(length(media_bytes)),0) AS bytes FROM telegram_relay_outbox WHERE status IN ('pending','sending')").get() as { count: number; bytes: number };
-    if (queue.count >= 128 || queue.bytes + input.bytes.length > QUEUE_MAX_BYTES) return false;
+    if (queue.count >= 128 || queue.bytes + input.bytes.length > QUEUE_MAX_BYTES) {
+      // Let an album finish staging even when its own videos exceed the ordinary queue budget.
+      if (!album || queue.count >= 138 || queue.bytes + input.bytes.length > QUEUE_MAX_BYTES + MAX_ALBUM_BYTES) return false;
+      const own = db.prepare(`SELECT COUNT(*) AS n,COALESCE(SUM(length(media_bytes)),0) AS bytes FROM telegram_relay_outbox
+        WHERE ${albumScope} AND status='pending' AND next_attempt_at=?`).get(...albumArgs(input), STAGED_ALBUM) as { n: number; bytes: number };
+      if (queue.count - own.n >= 128 || queue.bytes - own.bytes > QUEUE_MAX_BYTES || own.n >= 10 ||
+        own.bytes + input.bytes.length > MAX_ALBUM_BYTES) return false;
+    }
     const inserted = db.prepare(`INSERT OR IGNORE INTO telegram_relay_outbox
       (source_chat_id,source_message_id,media_group_id,fingerprint,queued_at,revision,media_kind,file_id,file_unique_id,caption,has_spoiler,
        next_attempt_at,origin,account_generation,source_selected_at,media_bytes,content_hash,visual_hash,media_prepared,mime_type,caption_entities,status,last_error)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)`)
       .run(content.sourceChatId, content.sourceMessageId, content.mediaGroupId, content.fingerprint, now, current.relay_revision,
-        content.mediaKind, "", sourceId, content.caption, Number(content.hasSpoiler), now, "account", input.accountGeneration, input.sourceSelectedAt,
+        content.mediaKind, "", sourceId, content.caption, Number(content.hasSpoiler), album ? STAGED_ALBUM : now, "account", input.accountGeneration, input.sourceSelectedAt,
         contentError ? null : input.bytes, hashes.contentHash, hashes.visualHash, mimeType,
         JSON.stringify(content.captionEntities), contentError ? "failed" : "pending", contentError);
-    if (inserted.changes) registerMedia(db, Number(inserted.lastInsertRowid), dayKey, keys);
+    if (inserted.changes) {
+      if (album) db.prepare("UPDATE telegram_relay_outbox SET album_source_ids=? WHERE id=?")
+        .run(JSON.stringify(input.albumSourceMessageIds), Number(inserted.lastInsertRowid));
+      registerMedia(db, Number(inserted.lastInsertRowid), dayKey, keys);
+    }
     return true;
   });
 }
@@ -508,7 +574,7 @@ function messageIdentityMatches(actual: Record<string, unknown>, targetChatId: n
 function ownsCaptionEdit(db: DatabaseSync, claim: CaptionEditClaim, now: number, phase: "attempting" | "account_attempting" | "account_rechecking" = "attempting"): boolean {
   return Boolean(db.prepare(`SELECT 1 FROM telegram_relay_outbox WHERE id=? AND status='sent' AND message_id=?
     AND source_version=? AND caption_edit_attempted_at>0 AND caption_edit_outcome=? AND lease_id=? AND lease_until>?
-    AND EXISTS(SELECT 1 FROM telegram_relay_state WHERE id='primary' AND send_lease_id=? AND send_lease_until>?)`)
+    AND EXISTS(SELECT 1 FROM telegram_relay_state WHERE id='primary' AND caption_lease_id=? AND caption_lease_until>?)`)
     .get(claim.job.id, claim.job.message_id, claim.job.source_version, phase, claim.job.lease_id, now, claim.job.lease_id, now));
 }
 function captionEditAllowed(db: DatabaseSync, claim: CaptionEditClaim, now: number, phase: "attempting" | "account_attempting" | "account_rechecking" = "attempting"): boolean {
@@ -540,13 +606,16 @@ async function repairTelegramRelayCaptionOnce(token: string, identity: number, s
     const runtime = synchronize(db, current, identity, clock()), now = clock();
     db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='uncertain',last_error=?,lease_id='',lease_until=0
       WHERE status='sent' AND caption_edit_outcome='attempting' AND lease_until<=?`).run(CAPTION_EDIT_UNCERTAIN_ERROR, now);
-    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.send_lease_until > now || runtime.next_send_at > now) return null;
+    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.caption_lease_until > now || runtime.next_caption_at > now || runtime.send_lease_until > now) return null;
     const placeholders = REPAIRABLE_CAPTION_ERRORS.map(() => "?").join(",");
     const job = db.prepare(`SELECT * FROM telegram_relay_outbox WHERE origin='account' AND source_selected_at>0 AND status='sent' AND revision=?
       AND message_id>0 AND sent_at>=? AND sent_at<=? AND caption_edit_attempted_at=0 AND last_error IN (${placeholders})
       AND source_content_hash NOT LIKE 'invalid:%'
       AND (?=0 OR id=?)
-      AND NOT EXISTS(SELECT 1 FROM telegram_relay_source_edits e WHERE e.outbox_id=telegram_relay_outbox.id AND e.outcome<>'applied_before_send')
+      AND (NOT EXISTS(SELECT 1 FROM telegram_relay_source_edits e WHERE e.outbox_id=telegram_relay_outbox.id AND e.outcome<>'applied_before_send')
+        OR (media_group_id<>'' AND caption_edit_outcome='album_buttons_due' AND EXISTS(
+          SELECT 1 FROM telegram_relay_source_edits e WHERE e.outbox_id=telegram_relay_outbox.id AND e.source_version=telegram_relay_outbox.source_version
+          AND e.status='confirmed' AND e.baseline_caption='' AND e.caption=telegram_relay_outbox.caption)))
       ORDER BY sent_at DESC,id DESC LIMIT 1`).get(current.relay_revision, now - CAPTION_EDIT_WINDOW_MS, now, ...REPAIRABLE_CAPTION_ERRORS,
         outboxId || 0, outboxId || 0) as RelayJob | undefined;
     if (!job) return null;
@@ -563,7 +632,7 @@ async function repairTelegramRelayCaptionOnce(token: string, identity: number, s
       return { invalid: true as const, entities: entities || [] };
     }
     const leaseId = randomUUID();
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?,next_send_at=? WHERE id='primary'")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?,next_caption_at=? WHERE id='primary'")
       .run(leaseId, now + LEASE_MS, now + SEND_MS);
     db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_attempted_at=?,caption_edit_outcome='attempting',lease_id=?,lease_until=?
       WHERE id=? AND status='sent' AND caption_edit_attempted_at=0`).run(now, leaseId, now + LEASE_MS, job.id);
@@ -576,7 +645,7 @@ async function repairTelegramRelayCaptionOnce(token: string, identity: number, s
     transaction(db, () => {
       if (ownsCaptionEdit(db, claim, clock())) db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='invalid',last_error=?,lease_id='',lease_until=0
         WHERE id=? AND lease_id=?`).run(CAPTION_EDIT_INVALID_ERROR, claim.job.id, claim.job.lease_id);
-      db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0 WHERE id='primary' AND send_lease_id=?").run(claim.job.lease_id);
+      db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0 WHERE id='primary' AND caption_lease_id=?").run(claim.job.lease_id);
     });
     auditCaptionEdit("invalid", claim.entities); return true;
   }
@@ -593,17 +662,20 @@ async function repairTelegramRelayCaptionOnce(token: string, identity: number, s
       else { error = deliveryWarning(claim.job.caption, claim.entities, reply.result); outcome = error ? "changed" : "preserved"; }
     } else if (reply && !reply.ok && reply.code >= 400 && reply.code < 500) {
       outcome = "rejected"; error = CAPTION_EDIT_REJECTED_ERROR;
-      if (reply.code === 429) nextSend = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(SEND_MS, reply.retryAfter * 1000));
+      if (reply.code === 429) {
+        nextSend = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(SEND_MS, reply.retryAfter * 1000));
+        db.prepare("UPDATE telegram_relay_state SET next_send_at=MAX(next_send_at,?) WHERE id='primary'").run(nextSend);
+      }
       if (reply.code === 401 || reply.code === 403) {
         const accessError = reply.code === 401 ? TOKEN_ERROR : TARGET_ERROR;
         nextSend = now + VERIFY_MS;
         db.prepare(`UPDATE telegram_relay_state SET ready_until=0,next_poll_at=MAX(next_poll_at,?),last_error=?
-          WHERE id='primary' AND send_lease_id=?`).run(nextSend, accessError, claim.job.lease_id);
+          WHERE id='primary' AND caption_lease_id=?`).run(nextSend, accessError, claim.job.lease_id);
       }
     }
     db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome=?,last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?`)
       .run(outcome, error, claim.job.id, claim.job.lease_id);
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?) WHERE id='primary' AND send_lease_id=?")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0,next_caption_at=MAX(next_caption_at,?) WHERE id='primary' AND caption_lease_id=?")
       .run(nextSend, claim.job.lease_id);
   });
   auditCaptionEdit(outcome, claim.entities, reply?.ok ? reply.result : undefined, claim.job.caption);
@@ -645,7 +717,7 @@ async function recheckTelegramRelayCaptionWithAccountOnce(identity: number, snap
     const expired = db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='account_invalid_final',last_error=?,lease_id='',lease_until=0
       WHERE status='sent' AND caption_edit_outcome='account_rechecking' AND lease_until<=?`).run(CAPTION_EDIT_INVALID_ERROR, now);
     if (expired.changes) return { expired: true as const };
-    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.send_lease_until > now || runtime.next_send_at > now) return null;
+    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.caption_lease_until > now || runtime.next_caption_at > now) return null;
     const job = db.prepare(`SELECT * FROM telegram_relay_outbox WHERE origin='account' AND source_selected_at>0 AND status='sent' AND revision=? AND message_id>0
       AND sent_at>=? AND sent_at<=? AND next_attempt_at<=? AND caption_edit_attempted_at>0
       AND instr(caption_entities,'"custom_emoji"')>0
@@ -672,7 +744,7 @@ async function recheckTelegramRelayCaptionWithAccountOnce(identity: number, snap
       return { invalid: true as const, entities: entities || [], waitingCount, persisted: changed.changes > 0 };
     }
     const leaseId = randomUUID();
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?,next_send_at=? WHERE id='primary'")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?,next_caption_at=? WHERE id='primary'")
       .run(leaseId, now + LEASE_MS, now + SEND_MS);
     db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='account_rechecking',caption_edit_attempted_at=?,lease_id=?,lease_until=?,
       caption_edit_recheck_count=caption_edit_recheck_count+?,caption_metadata_recovery_count=caption_metadata_recovery_count+?
@@ -715,7 +787,7 @@ async function recheckTelegramRelayCaptionWithAccountOnce(identity: number, snap
     } else if (result.outcome === "unavailable") { outcome = "account_unavailable_final"; error = ACCOUNT_CAPTION_UNAVAILABLE_ERROR; }
     persisted = db.prepare("UPDATE telegram_relay_outbox SET caption_edit_outcome=?,last_error=?,next_attempt_at=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
       .run(outcome, error, nextAttempt, claim.job.id, claim.job.lease_id).changes > 0;
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?) WHERE id='primary' AND send_lease_id=?")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0,next_caption_at=MAX(next_caption_at,?) WHERE id='primary' AND caption_lease_id=?")
       .run(now + SEND_MS, claim.job.lease_id);
   });
   auditBlockedCaptionRecovery(outcome, claim.entities, waited, reason, persisted, result.attempted);
@@ -730,7 +802,7 @@ async function repairTelegramRelayCaptionWithAccountOnce(identity: number, snaps
     const runtime = synchronize(db, current, identity, clock()), now = clock();
     db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='account_uncertain',last_error=?,lease_id='',lease_until=0
       WHERE status='sent' AND caption_edit_outcome='account_attempting' AND lease_until<=?`).run(ACCOUNT_CAPTION_UNCERTAIN_ERROR, now);
-    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.send_lease_until > now || runtime.next_send_at > now) return null;
+    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.caption_lease_until > now || runtime.next_caption_at > now) return null;
     const job = db.prepare(`SELECT * FROM telegram_relay_outbox WHERE origin='account' AND source_selected_at>0 AND status='sent' AND revision=? AND message_id>0
       AND sent_at>=? AND sent_at<=? AND next_attempt_at<=? AND caption_edit_attempted_at>0
       AND source_content_hash NOT LIKE 'invalid:%'
@@ -755,7 +827,7 @@ async function repairTelegramRelayCaptionWithAccountOnce(identity: number, snaps
       return { invalid: true as const, entities: entities || [], waitingCount, persisted: changed.changes > 0, outcome };
     }
     const leaseId = randomUUID();
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?,next_send_at=? WHERE id='primary'")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?,next_caption_at=? WHERE id='primary'")
       .run(leaseId, now + LEASE_MS, now + SEND_MS);
     db.prepare(`UPDATE telegram_relay_outbox SET caption_edit_outcome='account_attempting',caption_edit_attempted_at=?,lease_id=?,lease_until=?
       WHERE id=? AND status='sent'`).run(now, leaseId, now + LEASE_MS, job.id);
@@ -771,7 +843,7 @@ async function repairTelegramRelayCaptionWithAccountOnce(identity: number, snaps
       if (ownsCaptionEdit(db, claim, clock(), "account_attempting")) persisted = db.prepare(`UPDATE telegram_relay_outbox
         SET caption_edit_outcome=?,last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?`)
         .run(invalidOutcome, CAPTION_EDIT_INVALID_ERROR, claim.job.id, claim.job.lease_id).changes > 0;
-      db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0 WHERE id='primary' AND send_lease_id=?").run(claim.job.lease_id);
+      db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0 WHERE id='primary' AND caption_lease_id=?").run(claim.job.lease_id);
     });
     auditAccountCaptionEdit(invalidOutcome, claim.entities, false, claim.waitingCount, persisted ? "worker_guard_changed" : "worker_lease_lost", persisted); return true;
   }
@@ -812,7 +884,7 @@ async function repairTelegramRelayCaptionWithAccountOnce(identity: number, snaps
     }
     persisted = db.prepare("UPDATE telegram_relay_outbox SET caption_edit_outcome=?,last_error=?,next_attempt_at=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
       .run(outcome, error, nextAttempt, claim.job.id, claim.job.lease_id).changes > 0;
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?) WHERE id='primary' AND send_lease_id=?")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0,next_caption_at=MAX(next_caption_at,?) WHERE id='primary' AND caption_lease_id=?")
       .run(nextSend, claim.job.lease_id);
   });
   auditAccountCaptionEdit(outcome, claim.entities, result.attempted, waited, reason, persisted);
@@ -851,7 +923,7 @@ async function applyRelaySourceCaptionOnce(token: string, identity: number, snap
       WHERE status='pending' AND NOT EXISTS(SELECT 1 FROM telegram_relay_outbox o WHERE o.id=outbox_id
         AND o.revision=? AND o.source_version=telegram_relay_source_edits.source_version
         AND o.status IN ('sent','sending','pending'))`).run(current.relay_revision);
-    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.send_lease_until > now || runtime.next_send_at > now) return null;
+    if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.caption_lease_until > now || runtime.next_caption_at > now) return null;
     const edit = db.prepare(`SELECT e.* FROM telegram_relay_source_edits e JOIN telegram_relay_outbox o ON o.id=e.outbox_id
       WHERE e.status='pending' AND e.next_attempt_at<=? AND o.status='sent' AND o.message_id>0 AND o.origin='account' AND o.source_selected_at>0
       AND o.revision=? AND o.source_version=e.source_version AND (?=0 OR (o.id=? AND o.source_version=?))
@@ -867,7 +939,7 @@ async function applyRelaySourceCaptionOnce(token: string, identity: number, snap
       return { invalid: true as const };
     }
     const leaseId = randomUUID();
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?,next_send_at=? WHERE id='primary'")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?,next_caption_at=? WHERE id='primary'")
       .run(leaseId, now + LEASE_MS, now + SEND_MS);
     // The baseline becomes immutable when claimed, after any preceding revision's readback settled.
     db.prepare(`UPDATE telegram_relay_source_edits SET status='attempting',outcome='account_attempting',attempted_at=?,
@@ -893,7 +965,7 @@ async function applyRelaySourceCaptionOnce(token: string, identity: number, snap
     const now = clock(), latest = settings(db), runtime = state(db);
     const active = db.prepare("SELECT 1 FROM telegram_relay_source_edits WHERE id=? AND status='attempting' AND lease_id=? AND lease_until>?")
       .get(claim.edit.id, claim.edit.lease_id, now);
-    if (!active || runtime.send_lease_id !== claim.edit.lease_id || runtime.send_lease_until <= now) return;
+    if (!active || runtime.caption_lease_id !== claim.edit.lease_id || runtime.caption_lease_until <= now) return;
     const currentJob = db.prepare("SELECT * FROM telegram_relay_outbox WHERE id=?").get(claim.job.id) as RelayJob | undefined;
     const valid = enabled(latest) && latest.relay_revision === claim.settings.relay_revision
       && latest.token_ciphertext === claim.settings.token_ciphertext && runtime.target_chat_id === claim.targetChatId
@@ -914,14 +986,20 @@ async function applyRelaySourceCaptionOnce(token: string, identity: number, snap
       next_attempt_at=?,preflight_waits=preflight_waits+? WHERE id=? AND lease_id=?`)
       .run(status, outcome, preserved ? "" : SOURCE_CAPTION_ERROR, retryAt, Number(waiting), claim.edit.id, claim.edit.lease_id);
     persisted = true;
-    if (preserved) db.prepare(`UPDATE telegram_relay_outbox SET caption=?,caption_entities=?,
-      last_error=CASE WHEN source_version=? THEN '' ELSE last_error END,lease_id='',lease_until=0
-      WHERE id=? AND lease_id=?`).run(claim.edit.caption, claim.edit.caption_entities, claim.edit.source_version, claim.job.id, claim.edit.lease_id);
+    if (preserved) {
+      const needsButtons = Boolean(claim.job.media_group_id && !claim.job.caption && claim.edit.caption);
+      db.prepare(`UPDATE telegram_relay_outbox SET caption=?,caption_entities=?,
+        last_error=CASE WHEN source_version=? THEN ? ELSE last_error END,
+        caption_edit_outcome=CASE WHEN ? THEN 'album_buttons_due' ELSE caption_edit_outcome END,
+        caption_edit_attempted_at=CASE WHEN ? THEN 0 ELSE caption_edit_attempted_at END,lease_id='',lease_until=0
+        WHERE id=? AND lease_id=?`).run(claim.edit.caption, claim.edit.caption_entities, claim.edit.source_version,
+          needsButtons ? CAPTION_BUTTONS_CHANGED_ERROR : "", Number(needsButtons), Number(needsButtons), claim.job.id, claim.edit.lease_id);
+    }
     else if (waiting) db.prepare("UPDATE telegram_relay_outbox SET lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
       .run(claim.job.id, claim.edit.lease_id);
     else db.prepare("UPDATE telegram_relay_outbox SET last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
       .run(SOURCE_CAPTION_ERROR, claim.job.id, claim.edit.lease_id);
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?) WHERE id='primary' AND send_lease_id=?")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0,next_caption_at=MAX(next_caption_at,?) WHERE id='primary' AND caption_lease_id=?")
       .run(now + SEND_MS, claim.edit.lease_id);
   });
   if (loggedOutcome !== "account_preserved" || sourceCaptionAuditBudget-- > 0) console.info("Telegram relay source caption edit check.", JSON.stringify({ outcome: loggedOutcome, attempted: result.attempted,
@@ -967,10 +1045,10 @@ async function observeTelegramRelayCaptionOnce(token: string, identity: number, 
     if (focus && (at < focus.verifiedAt || at - focus.verifiedAt > 60_000)) return null;
     if (focus && !isCaptionWatchFocusCurrent(db, focus.outboxId, focus.sourceVersion, focus.watchStartedAt, at)) return null;
     const runtime = synchronize(db, current, identity, at);
-    if (runtime.ready_until <= at || runtime.target_chat_id >= 0 || runtime.send_lease_until > at || runtime.next_send_at > at) return null;
+    if (runtime.ready_until <= at || runtime.target_chat_id >= 0 || runtime.caption_lease_until > at || runtime.next_caption_at > at) return null;
     db.prepare(`UPDATE telegram_relay_outbox SET caption_watch_outcome='waiting',caption_watch_last_error=?,lease_id='',lease_until=0
       WHERE caption_watch_outcome='checking' AND lease_until<=?`).run(WATCH_WAIT_ERROR, at);
-    const job = db.prepare(`SELECT o.* FROM telegram_relay_outbox o WHERE o.status='sent' AND o.message_id>0
+    const job = db.prepare(`SELECT o.* FROM telegram_relay_outbox o WHERE o.status='sent' AND o.message_id>0 AND (o.caption<>'' OR o.source_version>0)
       AND o.revision=? AND o.source_chat_id<>? AND o.source_content_hash NOT LIKE 'invalid:%'
       AND (?=1 OR o.caption_watch_next_at<=?) AND o.lease_until<=?
       AND (?=0 OR (o.id=? AND o.source_version=?))
@@ -998,7 +1076,7 @@ async function observeTelegramRelayCaptionOnce(token: string, identity: number, 
     const leaseId = randomUUID();
     db.prepare(`UPDATE telegram_relay_outbox SET caption_watch_outcome='checking',caption_watch_source_version=?,lease_id=?,lease_until=?
       WHERE id=? AND status='sent' AND lease_until<=?`).run(job.source_version, leaseId, at + LEASE_MS, job.id, at);
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?,next_send_at=? WHERE id='primary'")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id=?,caption_lease_until=?,next_caption_at=? WHERE id='primary'")
       .run(leaseId, at + LEASE_MS, at + SEND_MS);
     const previousVerified = job.caption_watch_outcome === "consistent" && job.caption_watch_source_version === job.source_version;
     const uncertain = !previousVerified && (source?.status === "uncertain" || /uncertain|attempting|rechecking/.test(job.caption_edit_outcome))
@@ -1019,7 +1097,7 @@ async function observeTelegramRelayCaptionOnce(token: string, identity: number, 
     const at = clock(), latest = settings(db), runtime = state(db);
     const job = db.prepare("SELECT * FROM telegram_relay_outbox WHERE id=?").get(claim.job.id) as RelayJob | undefined;
     if (!job || job.status !== "sent" || job.message_id !== claim.job.message_id || job.lease_id !== claim.leaseId
-      || job.lease_until <= at || runtime.send_lease_id !== claim.leaseId || runtime.send_lease_until <= at) return false;
+      || job.lease_until <= at || runtime.caption_lease_id !== claim.leaseId || runtime.caption_lease_until <= at) return false;
     const valid = enabled(latest) && latest.relay_caption_watch_enabled === 1 && latest.relay_revision === claim.settings.relay_revision
       && latest.token_ciphertext === claim.settings.token_ciphertext && runtime.target_chat_id === claim.targetChatId
       && job.source_version === claim.job.source_version && job.caption === claim.job.caption && job.caption_entities === claim.job.caption_entities
@@ -1047,7 +1125,7 @@ async function observeTelegramRelayCaptionOnce(token: string, identity: number, 
       WHERE id=? AND source_version=?`).run(claim.desired.caption, claim.desired.caption_entities, job.id, claim.job.source_version);
     if (consistent && claim.source) db.prepare(`UPDATE telegram_relay_source_edits SET status='confirmed',outcome='account_readback_preserved',last_error=''
       WHERE id=? AND source_version=? AND status IN ('uncertain','failed')`).run(claim.source.id, claim.job.source_version);
-    db.prepare("UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?) WHERE id='primary' AND send_lease_id=?")
+    db.prepare("UPDATE telegram_relay_state SET caption_lease_id='',caption_lease_until=0,next_caption_at=MAX(next_caption_at,?) WHERE id='primary' AND caption_lease_id=?")
       .run(at + SEND_MS, claim.leaseId);
     return true;
   });
@@ -1129,24 +1207,31 @@ async function processCaptionWatchWindow(token: string, identity: number, snapsh
   return false;
 }
 
-export async function deliverTelegramRelayOnce(decryptToken: DecryptToken, clock = Date.now) {
-  const db = getSqlite();
-  const snapshot = settings(db);
-  if (!enabled(snapshot)) { transaction(db, () => cancelRelayPending(db, clock())); return; }
-  let token = "";
-  try { token = decryptToken(snapshot.token_ciphertext); } catch { /* Keep credentials private. */ }
-  const identity = botId(token);
-  if (!token || !identity) return;
+async function checkRelayCaptionsOnce(token: string, identity: number, snapshot: RelaySettings, clock: () => number) {
   if (snapshot.relay_caption_serial_enabled === 1 && snapshot.relay_caption_watch_enabled === 1) {
-    if (await processCaptionWatchWindow(token, identity, snapshot, clock)) return;
+    await processCaptionWatchWindow(token, identity, snapshot, clock);
   } else {
     if (await applyRelaySourceCaptionOnce(token, identity, snapshot, clock)) return;
     if (await recheckTelegramRelayCaptionWithAccountOnce(identity, snapshot, clock)) return;
     if (await repairTelegramRelayCaptionWithAccountOnce(identity, snapshot, clock)) return;
     if (await repairTelegramRelayCaptionOnce(token, identity, snapshot, clock)) return;
-    if (await observeTelegramRelayCaptionOnce(token, identity, snapshot, clock)) return;
+    await observeTelegramRelayCaptionOnce(token, identity, snapshot, clock);
   }
-  const claim = transaction(db, () => {
+}
+
+export async function deliverTelegramRelayOnce(decryptToken: DecryptToken, clock = Date.now, work: "media" | "captions" | "both" = "both") {
+  const db = getSqlite();
+  const snapshot = settings(db);
+  if (!enabled(snapshot)) {
+    if (work !== "captions") transaction(db, () => cancelRelayPending(db, clock()));
+    return;
+  }
+  let token = "";
+  try { token = decryptToken(snapshot.token_ciphertext); } catch { /* Keep credentials private. */ }
+  const identity = botId(token);
+  if (!token || !identity) return;
+  if (work === "captions") return checkRelayCaptionsOnce(token, identity, snapshot, clock);
+  const batch = transaction(db, () => {
     const current = settings(db);
     if (!enabled(current) || current.token_ciphertext !== snapshot.token_ciphertext) return null;
     const runtime = synchronize(db, current, identity, clock());
@@ -1175,6 +1260,9 @@ export async function deliverTelegramRelayOnce(decryptToken: DecryptToken, clock
           WHERE a.id='primary' AND a.stage='connected' AND a.session_ciphertext<>'' AND a.generation=account_generation
             AND s.chat_id=source_chat_id AND s.selected=1 AND s.joined=1 AND s.blocked=0 AND s.selected_at=source_selected_at AND s.selected_at<=queued_at)`).run();
     }
+    // Release bytes for an abandoned partial download even if the source post disappeared or the process restarted.
+    db.prepare(`UPDATE telegram_relay_outbox SET status='cancelled',last_error=?,media_bytes=NULL
+      WHERE status='pending' AND next_attempt_at=? AND queued_at<?`).run(ALBUM_ERROR, STAGED_ALBUM, now - CAPTION_EDIT_WINDOW_MS);
     const brandedCandidates = db.prepare(`SELECT id,caption FROM telegram_relay_outbox
       WHERE status='pending' AND revision=? AND instr(caption,'365FreeBonus X ')>0`).all(current.relay_revision) as { id: number; caption: string }[];
     for (const candidate of brandedCandidates) {
@@ -1183,19 +1271,40 @@ export async function deliverTelegramRelayOnce(decryptToken: DecryptToken, clock
         WHERE id=? AND status='pending'`).run(GAME_TIPS_RELAY_SKIP, candidate.id);
     }
     if (runtime.ready_until <= now || runtime.target_chat_id >= 0 || runtime.send_lease_until > now || runtime.next_send_at > now) return null;
-    const job = db.prepare(`SELECT * FROM telegram_relay_outbox WHERE status='pending' AND origin='account' AND source_selected_at>0 AND revision=? AND next_attempt_at<=?
-      AND source_content_hash NOT LIKE 'invalid:%'
-      ORDER BY next_attempt_at,id LIMIT 1`).get(current.relay_revision, now) as RelayJob | undefined;
-    if (!job) return null;
-    const leaseId = randomUUID();
+    // Read sizes and metadata only. The transport reads the selected bytes when it writes each attachment.
+    const first = db.prepare(`SELECT ${dispatchColumns} FROM telegram_relay_outbox WHERE status='pending' AND origin='account' AND source_selected_at>0
+      AND revision=? AND next_attempt_at<=? AND source_content_hash NOT LIKE 'invalid:%'
+      ORDER BY next_attempt_at,id LIMIT 1`).get(current.relay_revision, now) as DispatchJob | undefined;
+    if (!first) return null;
+    const group = first.media_group_id ? db.prepare(`SELECT ${dispatchColumns} FROM telegram_relay_outbox WHERE ${albumScope}
+      AND status='pending' ORDER BY source_message_id LIMIT 11`).all(first.source_chat_id, first.media_group_id, first.account_generation,
+        first.source_selected_at, first.revision) as DispatchJob[] : [first];
+    if (group.some(job => job.next_attempt_at > now || job.source_content_hash.startsWith("invalid:"))) {
+      db.prepare("UPDATE telegram_relay_outbox SET next_attempt_at=? WHERE id=?").run(now + 5_000, first.id);
+      return null;
+    }
+    const expected = JSON.stringify(group.map(job => job.source_message_id));
+    if (group.length > 10 || group.some(job => job.album_source_ids && job.album_source_ids !== expected) || !group.some(job => job.caption.trim())) {
+      db.prepare(`UPDATE telegram_relay_outbox SET status='failed',last_error=?,media_bytes=NULL WHERE ${albumScope} AND status='pending'`)
+        .run(ALBUM_ERROR, first.source_chat_id, first.media_group_id, first.account_generation, first.source_selected_at, first.revision);
+      return null;
+    }
+    const leaseId = randomUUID(), until = now + (group.length > 1 ? ALBUM_LEASE_MS : LEASE_MS);
     db.prepare("UPDATE telegram_relay_state SET send_lease_id=?,send_lease_until=?,next_send_at=? WHERE id='primary'")
-      .run(leaseId, now + LEASE_MS, now + SEND_MS);
-    db.prepare("UPDATE telegram_relay_outbox SET status='sending',attempts=attempts+1,lease_id=?,lease_until=? WHERE id=? AND status='pending'")
-      .run(leaseId, now + LEASE_MS, job.id);
-    return { settings: current, targetChatId: runtime.target_chat_id,
-      job: { ...job, attempts: job.attempts + 1, lease_id: leaseId, lease_until: now + LEASE_MS } };
+      .run(leaseId, until, now + SEND_MS);
+    const lock = db.prepare("UPDATE telegram_relay_outbox SET status='sending',attempts=attempts+1,lease_id=?,lease_until=? WHERE id=? AND status='pending'");
+    return group.map(job => {
+      lock.run(leaseId, until, job.id);
+      return { settings: current, targetChatId: runtime.target_chat_id,
+        job: { ...job, attempts: job.attempts + 1, lease_id: leaseId, lease_until: until } };
+    });
   });
-  if (!claim) return;
+  if (!batch) {
+    if (work === "both") await checkRelayCaptionsOnce(token, identity, snapshot, clock);
+    return;
+  }
+  if (batch.length > 1) return deliverAlbum(db, token, batch, clock);
+  const [claim] = batch;
   const captionEntities = storedCaptionEntities(claim.job);
   const preparedSafe = captionEntities && inspectRelayDelivery(claim.job.caption, captionEntities,
     { caption: claim.job.caption, caption_entities: captionEntities, reply_markup: { inline_keyboard: relayKeyboard() } }).linksSafe;
@@ -1218,7 +1327,7 @@ export async function deliverTelegramRelayOnce(decryptToken: DecryptToken, clock
     return;
   }
   // Only personally observed media bytes can be published.
-  let uploadBytes = claim.job.media_bytes ? Buffer.from(claim.job.media_bytes) : null;
+  let uploadBytes: Buffer | null = readClaimedMedia(db, claim);
   if (!claim.job.media_prepared || !uploadBytes?.length) {
     transaction(db, () => {
       releaseUnsubmittedSend(db, claim);
@@ -1259,54 +1368,142 @@ export async function deliverTelegramRelayOnce(decryptToken: DecryptToken, clock
   const reply = await telegramRequest(token, method, parameters, upload).catch(() => null);
   uploadBytes = null;
   transaction(db, () => {
-    const now = clock();
-    let nextSend = now + SEND_MS;
-    const owned = ownsSend(db, claim, now);
-    const rejected = reply && !reply.ok && reply.code >= 400 && reply.code < 500;
-    if (!rejected) retainMediaDay(db, claim.job.id, relayDayKey(now), jobMediaKeys(db, claim.job));
-    if (owned) {
-      if (reply?.ok && typeof reply.result.message_id === "number" && Number.isSafeInteger(reply.result.message_id) && reply.result.message_id > 0) {
-        const warning = messageIdentityMatches(reply.result, claim.targetChatId)
-          ? deliveryWarning(claim.job.caption, captionEntities, reply.result) : CAPTION_REPLY_TARGET_ERROR;
-        auditEmojiDelivery(captionEntities, reply.result.caption_entities, warning ? "changed" : "preserved");
-        db.prepare(`UPDATE telegram_relay_outbox SET status='sent',sent_at=?,message_id=?,
-          last_error=CASE WHEN source_content_hash LIKE 'invalid:%' THEN last_error ELSE ? END,
-          lease_id='',lease_until=0 WHERE id=? AND lease_id=?`)
-          .run(now, reply.result.message_id, warning, claim.job.id, claim.job.lease_id);
-        registerCaptionWatchWindow(db, claim.job.id, now);
+    const nextSend = finishRelayMember(db, claim, captionEntities, reply, clock());
+    releaseSendLease(db, claim, nextSend);
+  });
+}
+
+function releaseSendLease(db: DatabaseSync, claim: SendClaim, next: number) {
+  db.prepare(`UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?)
+    WHERE id='primary' AND send_lease_id=?`).run(next, claim.job.lease_id);
+}
+function readClaimedMedia(db: DatabaseSync, claim: DispatchClaim) {
+  const row = db.prepare("SELECT media_bytes FROM telegram_relay_outbox WHERE id=? AND status='sending' AND lease_id=?")
+    .get(claim.job.id, claim.job.lease_id) as { media_bytes: Uint8Array | null } | undefined;
+  const bytes = row?.media_bytes;
+  return bytes?.length === claim.job.byte_length && bytes.length ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : null;
+}
+
+async function deliverAlbum(db: DatabaseSync, token: string, batch: DispatchClaim[], clock: () => number) {
+  const first = batch[0], entities = batch.map(({ job }) => storedCaptionEntities(job));
+  const media = batch.map((claim, i) => ({
+    kind: claim.job.media_kind === "video" ? "video" as const : "photo" as const,
+    mime: claim.job.media_kind === "video" ? claim.job.mime_type || "video/mp4" : "image/jpeg",
+    caption: claim.job.caption, entities: entities[i] || [], spoiler: Boolean(claim.job.has_spoiler),
+    byteLength: claim.job.byte_length, readBytes() {
+      const bytes = readClaimedMedia(db, claim);
+      if (!bytes) throw new Error("Telegram album attachment is unavailable.");
+      return bytes;
+    },
+  }));
+  const documents = relayAlbumUsesDocuments(media);
+  const reserved = transaction(db, () => {
+    const at = clock();
+    if (!batch.every(claim => sendAllowed(db, claim, at))) {
+      for (const claim of batch) if (ownsSend(db, claim, at)) db.prepare(`UPDATE telegram_relay_outbox SET status='pending',
+        attempts=MAX(0,attempts-1),lease_id='',lease_until=0 WHERE id=? AND lease_id=?`).run(claim.job.id, claim.job.lease_id);
+      releaseSendLease(db, first, at);
+      return false;
+    }
+    // Every member must remain safe to submit together. A queued invalid member never becomes a partial album.
+    const invalid = batch.some(({ job }, i) => job.media_kind === "animation" || !job.media_prepared || !job.byte_length ||
+      !entities[i] || job.caption.length > 1024 || job.caption && !inspectRelayDelivery(job.caption, media[i].entities,
+        { caption: job.caption, caption_entities: media[i].entities, reply_markup: { inline_keyboard: relayKeyboard() } }).linksSafe ||
+      (documents && media[i].spoiler));
+    if (invalid) {
+      db.prepare("UPDATE telegram_relay_outbox SET status='failed',last_error=?,media_bytes=NULL,lease_id='',lease_until=0 WHERE lease_id=? AND status='sending'")
+        .run(ALBUM_ERROR, first.job.lease_id);
+      releaseSendLease(db, first, at);
+      return false;
+    }
+    const days = new Set([relayDayKey(at), relayDayKey(first.job.lease_until)]);
+    let duplicate = false;
+    for (const claim of batch) {
+      const keys = jobMediaKeys(db, claim.job);
+      for (const day of days) if (!registerMedia(db, claim.job.id, day, keys)) { duplicate = true; break; }
+    }
+    if (duplicate) {
+      // The group became incomplete across a day boundary. Do not send its remaining members separately.
+      db.prepare(`UPDATE telegram_relay_outbox SET status='cancelled',last_error=?,media_bytes=NULL,lease_id='',lease_until=0
+        WHERE lease_id=? AND status='sending'`).run(ALBUM_ERROR, first.job.lease_id);
+      releaseSendLease(db, first, at);
+      return false;
+    }
+    return true;
+  });
+  if (!reserved) return;
+  const response = await telegramRelayAlbumRequest(token, first.targetChatId, media).catch(() => null);
+  let confirmed: Record<string, unknown>[] | undefined;
+  if (response?.ok && response.result.length === batch.length) {
+    const results = response.result;
+    const groupId = results[0]?.media_group_id;
+    if (typeof groupId === "string" && groupId && results.every((message, i) =>
+      messageIdentityMatches(message, first.targetChatId) && message.media_group_id === groupId &&
+      (i === 0 || Number(message.message_id) > Number(results[i - 1].message_id)) &&
+      (documents ? !!message.document : media[i].kind === "photo" ? Array.isArray(message.photo) && message.photo.length > 0 : !!message.video))) {
+      confirmed = results;
+    }
+  }
+  transaction(db, () => {
+    const at = clock();
+    let nextSend = at + SEND_MS;
+    for (const [i, claim] of batch.entries()) {
+      const reply = confirmed ? { ok: true as const, result: confirmed[i] } : response && !response.ok ? response : null;
+      nextSend = Math.max(nextSend, finishRelayMember(db, claim, media[i].entities, reply, at));
+    }
+    releaseSendLease(db, first, nextSend);
+  });
+}
+
+function finishRelayMember(db: DatabaseSync, claim: SendClaim, captionEntities: RelayCaptionEntity[],
+  reply: Awaited<ReturnType<typeof telegramRequest>>, now: number) {
+  let nextSend = now + SEND_MS;
+  const owned = ownsSend(db, claim, now);
+  const rejected = reply && !reply.ok && reply.code >= 400 && reply.code < 500;
+  if (!rejected) retainMediaDay(db, claim.job.id, relayDayKey(now), jobMediaKeys(db, claim.job));
+  if (owned) {
+    if (reply?.ok && typeof reply.result.message_id === "number" && Number.isSafeInteger(reply.result.message_id) && reply.result.message_id > 0) {
+      const blankCompanion = !claim.job.caption && claim.job.media_group_id && !reply.result.caption && !reply.result.caption_entities;
+      const warning = !messageIdentityMatches(reply.result, claim.targetChatId) ? CAPTION_REPLY_TARGET_ERROR
+        : blankCompanion ? "" : deliveryWarning(claim.job.caption, captionEntities, reply.result);
+      auditEmojiDelivery(captionEntities, reply.result.caption_entities, warning ? "changed" : "preserved");
+      db.prepare(`UPDATE telegram_relay_outbox SET status='sent',sent_at=?,message_id=?,
+        last_error=CASE WHEN source_content_hash LIKE 'invalid:%' THEN last_error ELSE ? END,
+        lease_id='',lease_until=0 WHERE id=? AND lease_id=?`)
+        .run(now, reply.result.message_id, warning, claim.job.id, claim.job.lease_id);
+      if (claim.job.caption) registerCaptionWatchWindow(db, claim.job.id, now);
+    } else {
+      const code = reply && !reply.ok ? reply.code : 0;
+      auditEmojiDelivery(captionEntities, undefined, code === 400 || code === 401 || code === 403 ? "rejected" : "uncertain");
+      const retry = (code === 429 || code === 403) && claim.job.attempts < MAX_ATTEMPTS;
+      if (code === 429 || code === 403) {
+        const seconds = reply && !reply.ok ? reply.retryAfter : 0;
+        nextSend = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(code === 403 ? VERIFY_MS : SEND_MS, seconds * 1_000, SEND_MS * 2 ** (claim.job.attempts - 1)));
+        if (code === 429) db.prepare("UPDATE telegram_relay_state SET next_caption_at=MAX(next_caption_at,?) WHERE id='primary'").run(nextSend);
+        const error = code === 403 ? TARGET_ERROR : "Telegram 正在限制图片转发频率，稍后重试。";
+        db.prepare("UPDATE telegram_relay_outbox SET status=?,next_attempt_at=?,last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
+          .run(retry ? "pending" : "failed", nextSend, error, claim.job.id, claim.job.lease_id);
+        if (code === 403) db.prepare("UPDATE telegram_relay_state SET ready_until=0,next_poll_at=MAX(next_poll_at,?),last_error=? WHERE id='primary'")
+          .run(nextSend, TARGET_ERROR);
       } else {
-        const code = reply && !reply.ok ? reply.code : 0;
-        auditEmojiDelivery(captionEntities, undefined, code === 400 || code === 401 || code === 403 ? "rejected" : "uncertain");
-        const retry = (code === 429 || code === 403) && claim.job.attempts < MAX_ATTEMPTS;
-        if (code === 429 || code === 403) {
-          const seconds = reply && !reply.ok ? reply.retryAfter : 0;
-          nextSend = Math.min(Number.MAX_SAFE_INTEGER, now + Math.max(code === 403 ? VERIFY_MS : SEND_MS, seconds * 1_000, SEND_MS * 2 ** (claim.job.attempts - 1)));
-          const error = code === 403 ? TARGET_ERROR : "Telegram 正在限制图片转发频率，稍后重试。";
-          db.prepare("UPDATE telegram_relay_outbox SET status=?,next_attempt_at=?,last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
-            .run(retry ? "pending" : "failed", nextSend, error, claim.job.id, claim.job.lease_id);
-          if (code === 403) db.prepare("UPDATE telegram_relay_state SET ready_until=0,next_poll_at=MAX(next_poll_at,?),last_error=? WHERE id='primary'")
-            .run(nextSend, TARGET_ERROR);
-        } else {
-          const status = code === 400 || code === 401 ? "failed" : "unknown";
-          const error = code === 401 ? TOKEN_ERROR : code === 400
-            ? captionEntities.some(entity => entity.type === "custom_emoji") ? CUSTOM_EMOJI_ERROR : "Telegram 拒绝图片转发，请检查目标群或频道权限和图片状态。" : UNCERTAIN;
-          db.prepare("UPDATE telegram_relay_outbox SET status=?,last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
-            .run(status, error, claim.job.id, claim.job.lease_id);
-          if (code === 401 || code === 400) db.prepare("UPDATE telegram_relay_state SET ready_until=0,next_poll_at=MAX(next_poll_at,?),last_error=? WHERE id='primary'")
-            .run(now + (code === 401 ? VERIFY_MS : SEND_MS), error);
-        }
+        const status = code === 400 || code === 401 ? "failed" : "unknown";
+        const error = code === 401 ? TOKEN_ERROR : code === 400
+          ? captionEntities.some(entity => entity.type === "custom_emoji") ? CUSTOM_EMOJI_ERROR : "Telegram 拒绝图片转发，请检查目标群或频道权限和图片状态。" : UNCERTAIN;
+        db.prepare("UPDATE telegram_relay_outbox SET status=?,last_error=?,lease_id='',lease_until=0 WHERE id=? AND lease_id=?")
+          .run(status, error, claim.job.id, claim.job.lease_id);
+        if (code === 401 || code === 400) db.prepare("UPDATE telegram_relay_state SET ready_until=0,next_poll_at=MAX(next_poll_at,?),last_error=? WHERE id='primary'")
+          .run(now + (code === 401 ? VERIFY_MS : SEND_MS), error);
       }
     }
-    // A trusted success or explicit rejection completed before midnight cannot
-    // publish in the next day. Unconfirmed outcomes retain both-day protection.
-    if (owned && ((reply?.ok && messageIdentityMatches(reply.result, claim.targetChatId))
-      || (reply && !reply.ok && reply.code >= 400 && reply.code < 500))) {
-      db.prepare("DELETE FROM telegram_relay_media_keys WHERE outbox_id=? AND day_key>?").run(claim.job.id, relayDayKey(now));
-    }
-    db.prepare("UPDATE telegram_relay_outbox SET media_bytes=NULL WHERE id=? AND status NOT IN ('pending','sending')").run(claim.job.id);
-    db.prepare(`UPDATE telegram_relay_state SET send_lease_id='',send_lease_until=0,next_send_at=MAX(next_send_at,?)
-      WHERE id='primary' AND send_lease_id=?`).run(nextSend, claim.job.lease_id);
-  });
+  }
+  // A trusted success or explicit rejection completed before midnight cannot
+  // publish in the next day. Unconfirmed outcomes retain both-day protection.
+  if (owned && ((reply?.ok && messageIdentityMatches(reply.result, claim.targetChatId))
+    || (reply && !reply.ok && reply.code >= 400 && reply.code < 500))) {
+    db.prepare("DELETE FROM telegram_relay_media_keys WHERE outbox_id=? AND day_key>?").run(claim.job.id, relayDayKey(now));
+  }
+  db.prepare("UPDATE telegram_relay_outbox SET media_bytes=NULL WHERE id=? AND status NOT IN ('pending','sending')").run(claim.job.id);
+  return nextSend;
 }
 
 const workers = globalThis as typeof globalThis & { telegramRelayWorkerStarted?: boolean };
@@ -1372,8 +1569,10 @@ export function startTelegramRelayWorker(decryptToken: DecryptToken) {
   })();
   let polling = false;
   let sending = false;
+  let checking = false;
   let pollError = false;
   let sendError = false;
+  let checkError = false;
   let monitorStatusAt = 0;
   const poll = async () => {
     if (polling) return;
@@ -1386,17 +1585,26 @@ export function startTelegramRelayWorker(decryptToken: DecryptToken) {
     if (sending) return;
     sending = true;
     try {
-      await deliverTelegramRelayOnce(decryptToken); sendError = false;
+      await deliverTelegramRelayOnce(decryptToken, Date.now, "media"); sendError = false;
+    } catch { if (!sendError) console.error("Telegram photo relay could not process its queue."); sendError = true; }
+    finally { sending = false; }
+  };
+  const check = async () => {
+    if (checking) return;
+    checking = true;
+    try {
+      await deliverTelegramRelayOnce(decryptToken, Date.now, "captions"); checkError = false;
       const now = Date.now();
       if (now - monitorStatusAt >= 60_000) {
         monitorStatusAt = now;
         console.info("Telegram relay caption monitor status.", JSON.stringify(relayCaptionWatchStatus(getSqlite(), now)));
       }
     }
-    catch { if (!sendError) console.error("Telegram photo relay could not process its queue."); sendError = true; }
-    finally { sending = false; }
+    catch { if (!checkError) console.error("Telegram photo relay could not check published captions."); checkError = true; }
+    finally { checking = false; }
   };
-  void poll(); void send();
+  void poll(); void send(); void check();
   setInterval(() => void poll(), WORKER_TICK_MS).unref();
   setInterval(() => void send(), WORKER_TICK_MS).unref();
+  setInterval(() => void check(), WORKER_TICK_MS).unref();
 }

@@ -11,6 +11,7 @@ import TelegramScheduledMessages from "./TelegramScheduledMessages";
 import TelegramHotVideos from "./TelegramHotVideos";
 import PopupNoticeSettings from "./PopupNoticeSettings";
 import PasswordSettings from "./PasswordSettings";
+import WithdrawalSourcesSettings from "./WithdrawalSourcesSettings";
 import SecureNotes from "./SecureNotes";
 import NotesActivity from "./NotesActivity";
 import "./social-contacts-admin.css";
@@ -19,6 +20,7 @@ import "./admin.css";
 
 const sections = {
   brands: { title: "品牌管理", description: "在一个地方，管理每个值得被发现的品牌。" },
+  withdrawals: { title: "实时提款", description: "管理各品牌的提款来源网址，查看后台自动识别结果。" },
   settings: { title: "网站设置", description: "让首页文字、站名和公告，都保持你的风格。" },
   notices: { title: "弹窗公告", description: "上传公告图片，设置点击链接和展示顺序。" },
   telegram: { title: "品牌通知", description: "管理品牌 Update、New 自动通知与发送记录。" },
@@ -368,6 +370,7 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
       <span className="cms-workspace-label">CONTENT WORKSPACE</span>
       <nav aria-label="后台导航">
         <button className={section === "brands" ? "active" : ""} aria-current={section === "brands" ? "page" : undefined} onClick={() => setSection("brands")}><LayoutGrid size={19} />{sections.brands.title}<span>{brands.length}</span></button>
+        <button className={section === "withdrawals" ? "active" : ""} aria-current={section === "withdrawals" ? "page" : undefined} title={sections.withdrawals.title} onClick={() => setSection("withdrawals")}><Globe size={19} />{sections.withdrawals.title}</button>
         <button className={section === "settings" ? "active" : ""} aria-current={section === "settings" ? "page" : undefined} onClick={() => setSection("settings")}><Settings2 size={19} />{sections.settings.title}</button>
         <button className={section === "notices" ? "active" : ""} aria-current={section === "notices" ? "page" : undefined} title={sections.notices.title} onClick={() => setSection("notices")}><Megaphone size={19} />{sections.notices.title}</button>
         <div className={`cms-nav-group${telegramSection ? " is-active" : ""}`}>
@@ -402,6 +405,7 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
           ? <TelegramScheduledMessages key={section} request={request} signInPath={signInPath}
             workspace={section === "gameTips" ? "gameTips" : "messages"} /> :
         section === "hotVideos" ? <TelegramHotVideos request={request} signInPath={signInPath} /> :
+        section === "withdrawals" ? <WithdrawalSourcesSettings request={request} signInPath={signInPath} /> :
         section === "notes" ? <SecureNotes request={request} signInPath={signInPath} /> :
         section === "password" ? <PasswordSettings request={request} signInPath={signInPath} /> :
         section === "notices" ? <PopupNoticeSettings request={request} signInPath={signInPath} uploadImage={uploadAdminImage} UploadButton={ImageUploadButton} /> :

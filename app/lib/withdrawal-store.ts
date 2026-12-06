@@ -2,16 +2,22 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isSafeImageUrl } from "./image-url";
 import { getSqlite } from "./sqlite";
-import type { PublicWithdrawalFeed, WithdrawalRecord } from "./withdrawal-types";
+import { publicWithdrawalUrl } from "./withdrawal-fetch";
+import type { AdminWithdrawalSource, PublicWithdrawalFeed, WithdrawalRecord } from "./withdrawal-types";
 
 const MINUTE = 60_000;
 const RETENTION = 24 * 60 * MINUTE;
 const MAX_SOURCE_ROWS = 100;
 const initialized = new WeakSet<DatabaseSync>();
 const visible = "b.published=1 AND (b.publish_at IS NULL OR b.publish_at<=?)";
-const currentSource = "b.id=s.brand_id AND b.link=s.source_url";
+const sourceUrl = "COALESCE(b.withdrawal_url,b.link)";
+const currentSource = `b.id=s.brand_id AND ${sourceUrl}=s.source_url`;
 export type WithdrawalClaim = { brandId: string; url: string; lease: string };
 export type WithdrawalOutcome = WithdrawalRecord[] | "unsupported" | "region-restricted" | "failed";
+
+export class WithdrawalSettingsError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
 
 function ensureSchema(db: DatabaseSync, now: number) {
   if (initialized.has(db)) return;
@@ -20,6 +26,7 @@ function ensureSchema(db: DatabaseSync, now: number) {
       source_url TEXT NOT NULL,
       next_check_at INTEGER NOT NULL DEFAULT 0,
       verified_at INTEGER NOT NULL DEFAULT 0,
+      last_checked_at INTEGER NOT NULL DEFAULT 0,
       region_restricted_at INTEGER NOT NULL DEFAULT 0,
       failures INTEGER NOT NULL DEFAULT 0,
       lease TEXT NOT NULL DEFAULT '',
@@ -31,16 +38,25 @@ function ensureSchema(db: DatabaseSync, now: number) {
       amount TEXT NOT NULL, currency TEXT NOT NULL,
       occurred_at INTEGER, first_seen_at INTEGER NOT NULL, position INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS withdrawal_records_brand ON withdrawal_records(brand_id);
-    CREATE TRIGGER IF NOT EXISTS withdrawal_reset_brand_source AFTER UPDATE OF link,published,publish_at ON brands
-      WHEN OLD.link<>NEW.link OR OLD.published<>NEW.published OR OLD.publish_at IS NOT NEW.publish_at
-      BEGIN DELETE FROM withdrawal_sources WHERE brand_id=OLD.id; END;`);
-  // Older workers treated an explicit regional block as unsupported. Check unverified sources once on upgrade.
+    CREATE INDEX IF NOT EXISTS withdrawal_records_brand ON withdrawal_records(brand_id);`);
   transaction(db, () => {
     const columns = db.prepare("PRAGMA table_info(withdrawal_sources)").all();
-    if (columns.some(column => column.name === "region_restricted_at")) return;
-    db.exec("ALTER TABLE withdrawal_sources ADD COLUMN region_restricted_at INTEGER NOT NULL DEFAULT 0");
-    db.prepare("UPDATE withdrawal_sources SET next_check_at=0 WHERE verified_at=0 AND lease_until<=?").run(now);
+    if (!columns.some(column => column.name === "region_restricted_at")) {
+      db.exec("ALTER TABLE withdrawal_sources ADD COLUMN region_restricted_at INTEGER NOT NULL DEFAULT 0");
+      db.prepare("UPDATE withdrawal_sources SET next_check_at=0 WHERE verified_at=0 AND lease_until<=?").run(now);
+    }
+    if (!columns.some(column => column.name === "last_checked_at")) {
+      db.exec("ALTER TABLE withdrawal_sources ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0");
+      db.exec("UPDATE withdrawal_sources SET last_checked_at=MAX(verified_at,region_restricted_at)");
+    }
+    if (!db.prepare("PRAGMA table_info(brands)").all().some(column => column.name === "withdrawal_url")) {
+      db.exec("ALTER TABLE brands ADD COLUMN withdrawal_url TEXT");
+      db.exec("DROP TRIGGER IF EXISTS withdrawal_reset_brand_source");
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS withdrawal_reset_brand_source AFTER UPDATE OF link,withdrawal_url,published,publish_at ON brands
+      WHEN COALESCE(OLD.withdrawal_url,OLD.link) IS NOT COALESCE(NEW.withdrawal_url,NEW.link)
+        OR OLD.published<>NEW.published OR OLD.publish_at IS NOT NEW.publish_at
+      BEGIN DELETE FROM withdrawal_sources WHERE brand_id=OLD.id; END;`);
   });
   initialized.add(db);
 }
@@ -57,13 +73,50 @@ function transaction<T>(db: DatabaseSync, work: () => T) {
   }
 }
 
+export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): AdminWithdrawalSource[] {
+  ensureSchema(db, now);
+  const rows = db.prepare(`WITH sources AS (
+      SELECT b.id AS brandId,b.name AS brandName,b.link AS brandUrl,b.withdrawal_url AS customUrl,b.sort_order,
+        s.verified_at,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,NULLIF(s.last_checked_at,0) AS checkedAt,
+        (SELECT COUNT(*) FROM withdrawal_records r WHERE r.brand_id=s.brand_id
+          AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?) AS recordCount
+      FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource} WHERE ${visible}
+    ) SELECT brandId,brandName,brandUrl,customUrl,checkedAt,recordCount,
+      CASE WHEN lease_until>? THEN 'checking' WHEN region_restricted_at>0 THEN 'restricted'
+           WHEN failures>0 THEN 'failed' WHEN verified_at>0 THEN CASE WHEN recordCount>0 THEN 'ok' ELSE 'empty' END
+           WHEN next_check_at>0 THEN 'unsupported' ELSE 'pending' END AS status
+      FROM sources ORDER BY sort_order,brandName,brandId`).all(now - RETENTION, now - RETENTION, now, now);
+  return rows as AdminWithdrawalSource[];
+}
+
+/** Set a private source override without changing the directory's public visit link. */
+export function saveAdminWithdrawalSource(brandId: string, url: string | null, expectedUrl: string | null, now = Date.now(), db = getSqlite()) {
+  let normalized: string | null = null;
+  if (url !== null) {
+    try {
+      if (url.length > 2048 || !/^https:\/\//i.test(url) || /[\u0000-\u0020\u007f\\]/.test(url)) throw new Error();
+      normalized = publicWithdrawalUrl(url).href;
+      if (normalized.length > 2048) throw new Error();
+    } catch { throw new WithdrawalSettingsError(400, "请输入有效的公开 HTTPS 网页链接（限 2048 个字符）。"); }
+  }
+  ensureSchema(db, now);
+  transaction(db, () => {
+    const brand = db.prepare(`SELECT b.withdrawal_url AS customUrl FROM brands b WHERE b.id=? AND ${visible}`)
+      .get(brandId, now) as { customUrl: string | null } | undefined;
+    if (!brand) throw new WithdrawalSettingsError(404, "品牌不存在或尚未发布。");
+    if (brand.customUrl === normalized) return;
+    if (brand.customUrl !== expectedUrl) throw new WithdrawalSettingsError(409, "来源链接已更改，请刷新后再保存。");
+    db.prepare("UPDATE brands SET withdrawal_url=? WHERE id=?").run(normalized, brandId);
+  });
+}
+
 /** A lease binds the public brand, exact configured link and this particular attempt. */
 export function claimWithdrawalSources(limit: number, now = Date.now(), db = getSqlite()): WithdrawalClaim[] {
   ensureSchema(db, now);
   return transaction(db, () => {
-    const rows = db.prepare(`SELECT b.id,b.link FROM brands b
+    const rows = db.prepare(`SELECT b.id,${sourceUrl} AS link FROM brands b
       LEFT JOIN withdrawal_sources s ON ${currentSource}
-      WHERE ${visible} AND (lower(b.link) LIKE 'https://%' OR lower(b.link) LIKE 'http://%')
+      WHERE ${visible} AND (lower(${sourceUrl}) LIKE 'https://%' OR lower(${sourceUrl}) LIKE 'http://%')
         AND COALESCE(s.next_check_at,0)<=? AND COALESCE(s.lease_until,0)<=?
       ORDER BY COALESCE(s.next_check_at,0),b.sort_order,b.id LIMIT ?`)
       .all(now, now, now, limit) as { id: string; link: string }[];
@@ -118,18 +171,18 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
         if (position >= MAX_SOURCE_ROWS) break;
         insert.run(id, claim.brandId, record.amount, record.currency, record.occurredAt, firstSeen.get(id) ?? now, position++);
       }
-      db.prepare("UPDATE withdrawal_sources SET verified_at=?,next_check_at=?,region_restricted_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
-        .run(now, now + MINUTE, claim.brandId);
+      db.prepare("UPDATE withdrawal_sources SET verified_at=?,last_checked_at=?,next_check_at=?,region_restricted_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
+        .run(now, now, now + MINUTE, claim.brandId);
     } else if (outcome === "unsupported" || outcome === "region-restricted") {
       // A hidden or restricted widget revokes the previous public snapshot immediately.
       db.prepare("DELETE FROM withdrawal_records WHERE brand_id=?").run(claim.brandId);
-      db.prepare("UPDATE withdrawal_sources SET next_check_at=?,region_restricted_at=?,verified_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
-        .run(now + 30 * MINUTE, outcome === "region-restricted" ? now : 0, claim.brandId);
+      db.prepare("UPDATE withdrawal_sources SET last_checked_at=?,next_check_at=?,region_restricted_at=?,verified_at=0,failures=0,lease='',lease_until=0 WHERE brand_id=?")
+        .run(now, now + 30 * MINUTE, outcome === "region-restricted" ? now : 0, claim.brandId);
     } else {
       const failures = Math.min(10, source.failures + 1);
       const retryMinutes = Math.min(15, 2 ** (failures - 1));
-      db.prepare("UPDATE withdrawal_sources SET next_check_at=?,failures=?,region_restricted_at=0,lease='',lease_until=0 WHERE brand_id=?")
-        .run(now + retryMinutes * MINUTE, failures, claim.brandId);
+      db.prepare("UPDATE withdrawal_sources SET last_checked_at=?,next_check_at=?,failures=?,region_restricted_at=0,lease='',lease_until=0 WHERE brand_id=?")
+        .run(now, now + retryMinutes * MINUTE, failures, claim.brandId);
     }
     return true;
   });

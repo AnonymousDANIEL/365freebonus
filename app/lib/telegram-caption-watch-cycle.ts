@@ -65,7 +65,7 @@ function scope(db: DatabaseSync): Scope | null {
       active: value.relay_enabled === 1 && value.relay_caption_watch_enabled === 1 && value.relay_caption_serial_enabled === 1 };
   } catch (error) { if (absentSchema(error)) return null; throw error; }
 }
-function eligible(value: Scope) { return `o.status='sent' AND o.message_id>0 AND o.revision=? AND o.source_chat_id<>?
+function eligible(value: Scope) { return `o.status='sent' AND o.message_id>0 AND (o.caption<>'' OR o.source_version>0) AND o.revision=? AND o.source_chat_id<>?
   AND o.origin='account' AND o.source_selected_at>0 AND o.account_generation=? AND ${value.accountSources ? `EXISTS(
     SELECT 1 FROM telegram_personal_sources s JOIN telegram_personal_source_posts w
       ON w.source_chat_id=s.chat_id AND w.selected_at=s.selected_at

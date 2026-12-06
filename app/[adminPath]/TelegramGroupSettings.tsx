@@ -507,7 +507,7 @@ export default function TelegramGroupSettings({ request, signInPath, view: reque
           <header className="cms-relay-header">
             <div>
               <h2 id="telegram-relay-title">转发设置</h2>
-              <p>仅转发已勾选并保存的来源频道收到的带文案媒体。</p>
+              <p>已勾选来源频道的照片、视频或 GIF 带有文案时即可转发。</p>
             </div>
             <span className={"cms-relay-pill" + (config.relay.enabled && config.relay.ready ? " is-connected" : "")}>
               <i aria-hidden="true" />{config.relay.enabled ? config.relay.ready ? "目标已连接" : "等待连接" : "已停用"}
@@ -552,7 +552,7 @@ export default function TelegramGroupSettings({ request, signInPath, view: reque
                 <div><strong>{windowMinutes}<span>分钟</span></strong><small>每条观察时长</small></div>
                 <div><strong>{checkMinutes}<span>分钟</span></strong><small>核对间隔</small></div>
               </div>
-              <p className="cms-relay-hint">每条独立检查 {windowMinutes} 分钟 · 每 {checkMinutes} 分钟核对一次。A 仍在检查时出现 B，B 会立即加入，A 继续到期。</p>
+              <p className="cms-relay-hint">发送后，每条独立检查 {windowMinutes} 分钟 · 每 {checkMinutes} 分钟核对一次。A 仍在检查时出现 B，B 会立即加入发送队列。</p>
               <p className="cms-relay-hint">来源文案变动时更新目标原帖。关闭网页或重启会保留计时和进度，待确认的媒体不会重复发送。</p>
             </section>
           </div>
@@ -790,7 +790,7 @@ export default function TelegramGroupSettings({ request, signInPath, view: reque
           <div className="cms-relay-disclosure-body cms-relay-rule-copy">
             <section>
               <h3>内容与文案</h3>
-              <p>处理开启后识别到的照片／视频／GIF＋文案。来源先发媒体、之后才补文案时，会在后续检查发现后转发；已转发的来源再编辑文案，会更新目标原贴。纯文字及禁止转发的内容会跳过。</p>
+              <p>同一则 Telegram 相册中的多张照片或视频共用一段文案时，系统会按来源顺序整组发送。单独发布的媒体分别发送。来源先发媒体、之后才补文案时，会在后续检查发现后转发；已转发的来源再编辑文案，会更新目标原贴。纯文字及禁止转发的内容会跳过。</p>
               <p>保留原文换行、文字格式和自定义 Emoji 资料；正文链接改为本站，按钮统一为以下三项。来源的新文案版本会排队更新目标原贴，并回读核对文字、格式、表情及按钮。</p>
               <ul className="cms-relay-links">
                 <li><strong>Visit website</strong><a href="https://365freebonus.com/" target="_blank" rel="noopener noreferrer">https://365freebonus.com/</a></li>
@@ -806,7 +806,7 @@ export default function TelegramGroupSettings({ request, signInPath, view: reque
             </section>
             <section>
               <h3>每日去重与计时</h3>
-              <p>按马来西亚日期（UTC+8）每天 00:00 重新计算媒体去重：同一天相同图片身份或内容会跳过，第二天新收到相同媒体可以再转发。文案相同不会单独去重，不同媒体仍可分别发送；未带文案的媒体暂不发送，后补文案仍须符合当天媒体去重。</p>
+              <p>按马来西亚日期（UTC+8）每天 00:00 重新计算媒体去重：同一天相同图片身份或内容会跳过，第二天新收到相同媒体可以再转发。文案相同不会单独去重，不同媒体仍可分别发送；整则消息或相册都没有文案时，系统等来源补上文案后再按当天的规则检查。</p>
               <p>当天记录在重新开启和重启后保留，历史消息不会在午夜自动重发；跨午夜仍在发送或结果未确认的请求会保留防重保护。系统会限速，并忽略自己的消息和目标群消息。观察结束不会改变下一条文案的发送时间。</p>
             </section>
           </div>

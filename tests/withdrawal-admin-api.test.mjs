@@ -1,0 +1,65 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+const root = mkdtempSync(path.join(tmpdir(), "withdrawal-source-api-"));
+function write(relative, contents) {
+  const file = path.join(root, relative);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, contents);
+}
+write("package.json", '{"type":"commonjs"}');
+symlinkSync(fileURLToPath(new URL("../node_modules", import.meta.url)), path.join(root, "node_modules"), "dir");
+for (const name of ["app/api/admin/withdrawal-sources/route", "app/api/admin/_security", "app/lib/auth-core",
+  "app/lib/withdrawal-store", "app/lib/withdrawal-fetch", "app/lib/image-url", "app/lib/sqlite"]) {
+  const input = readFileSync(new URL("../" + name + ".ts", import.meta.url), "utf8");
+  write(name + ".js", ts.transpileModule(input, { compilerOptions: { target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.CommonJS, esModuleInterop: true } }).outputText);
+}
+write("app/chatgpt-auth.js", "exports.user=null;exports.getChatGPTUser=async()=>exports.user;");
+write("app/lib/directory.js", "exports.PromotionValidationError=class extends Error{};exports.SettingsValidationError=class extends Error{};");
+const require = createRequire(import.meta.url);
+const routes = require(path.join(root, "app/api/admin/withdrawal-sources/route.js"));
+const auth = require(path.join(root, "app/chatgpt-auth.js"));
+const origin = "https://directory.example", endpoint = origin + "/api/admin/withdrawal-sources";
+const oldUrl = process.env.APP_URL, oldData = process.env.DATA_DIR;
+process.env.APP_URL = origin;
+process.env.DATA_DIR = path.join(root, "db");
+const db = require(path.join(root, "app/lib/sqlite.js")).getSqlite();
+db.exec(`INSERT INTO brands(id,name,slug,link,category,tagline,description,color,icon,published)
+  VALUES('alpha','Alpha','alpha','https://alpha.example/','All','','','','',1)`);
+test.after(() => {
+  db.close();
+  if (oldUrl === undefined) delete process.env.APP_URL; else process.env.APP_URL = oldUrl;
+  if (oldData === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldData;
+  rmSync(root, { recursive: true, force: true });
+});
+const input = { brandId: "alpha", url: "https://feed.example/list", expectedUrl: null };
+function put(value, headers = {}) {
+  return routes.PUT(new Request(endpoint, { method: "PUT", headers: { origin, "content-type": "application/json", ...headers },
+    body: JSON.stringify(value) }));
+}
+
+test("private source settings require a signed-in administrator and same-origin JSON mutations", async () => {
+  for (const res of [await routes.GET(new Request(endpoint)), await put(input)]) {
+    assert.equal(res.status, 401); assert.equal(res.headers.get("cache-control"), "no-store");
+  }
+  auth.user = { username: "test-admin" };
+  assert.equal((await put(input, { origin: "https://other.example" })).status, 403);
+  assert.equal((await put(input, { "content-type": "text/plain" })).status, 415);
+  assert.equal((await put({ brandId: "alpha", url: input.url })).status, 400);
+  assert.equal((await put({ ...input, url: "https://10.0.0.1/" })).status, 400);
+  const got = await routes.GET(new Request(endpoint)); assert.equal(got.status, 200);
+  assert.equal((await got.json()).sources[0].customUrl, null);
+  const saved = await put(input); assert.equal(saved.status, 200); assert.equal(saved.headers.get("cache-control"), "no-store");
+  const row = (await saved.json()).sources[0]; assert.equal(row.customUrl, input.url); assert.equal(row.brandName, "Alpha");
+  assert.equal(row.status, "pending");
+  assert.equal((await put({ ...input, url: null })).status, 409);
+  const restored = await put({ ...input, url: null, expectedUrl: input.url });
+  assert.equal(restored.status, 200); assert.equal((await restored.json()).sources[0].customUrl, null);
+});

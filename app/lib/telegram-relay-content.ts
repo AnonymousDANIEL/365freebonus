@@ -396,7 +396,7 @@ export function isGeneratedGameTipsCaption(caption: string): boolean {
 
 export function prepareRelayMessage(
   message: Record<string, unknown>,
-  context: { botId: number; targetChatId: number; startedAt: number },
+  context: { botId: number; targetChatId: number; startedAt: number; allowUncaptionedAlbumMember?: boolean },
 ): RelayMessage | null {
   if (!positive(context.botId) || !negative(context.targetChatId) || !positive(context.startedAt)) return null;
   const chat = record(message.chat);
@@ -406,8 +406,8 @@ export function prepareRelayMessage(
     || message.date * 1000 < Math.floor(context.startedAt / 1000) * 1000) return null;
   if (message.has_protected_content === true || chat.has_protected_content === true || message.paid_media != null
     || ownOrigin(message, context.botId, context.targetChatId) || ownKeyboard(message.reply_markup)) return null;
-  if (typeof message.caption !== "string" || !message.caption.trim() || message.caption.length > 16_384
-    || isGeneratedGameTipsCaption(message.caption)) return null;
+  const rawCaption = message.caption ?? "";
+  if (typeof rawCaption !== "string" || rawCaption.length > 16_384 || isGeneratedGameTipsCaption(rawCaption)) return null;
   let mediaKind: RelayMessage["mediaKind"];
   let media: Record<string, unknown> | undefined;
   if (Array.isArray(message.photo)) {
@@ -427,9 +427,11 @@ export function prepareRelayMessage(
   if (!media || !opaqueId(media.file_id, 2048) || !opaqueId(media.file_unique_id, 256)) return null;
   const mediaGroupId = message.media_group_id == null ? "" : message.media_group_id;
   if (mediaGroupId !== "" && !opaqueId(mediaGroupId, 128)) return null;
-  const rewritten = rewriteCaption(message.caption, message.caption_entities);
+  const allowEmpty = context.allowUncaptionedAlbumMember === true && mediaGroupId !== "" && mediaKind !== "animation";
+  if (!rawCaption.trim() && !allowEmpty) return null;
+  const rewritten = rewriteCaption(rawCaption.trim() ? rawCaption : "", message.caption_entities);
   const caption = rewritten.caption;
-  if (!caption.trim()) return null;
+  if (!caption.trim() && !allowEmpty) return null;
   const originalCustomEmojiCount = Array.isArray(message.caption_entities)
     ? message.caption_entities.filter(value => record(value)?.type === "custom_emoji").length : 0;
   const preservedCustomEmojiCount = rewritten.entities.filter(entity => entity.type === "custom_emoji").length;

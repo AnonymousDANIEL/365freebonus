@@ -9,7 +9,7 @@ import ts from "typescript";
 
 const fixture = mkdtempSync(path.join(tmpdir(), "withdrawal-store-"));
 writeFileSync(path.join(fixture, "package.json"), '{"type":"commonjs"}');
-for (const name of ["withdrawal-store", "withdrawal-worker", "image-url", "sqlite"]) {
+for (const name of ["withdrawal-store", "withdrawal-worker", "withdrawal-fetch", "image-url", "sqlite"]) {
   const file = readFileSync(new URL(`../app/lib/${name}.ts`, import.meta.url), "utf8");
   writeFileSync(path.join(fixture, name + ".js"), ts.transpileModule(file, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
@@ -122,6 +122,54 @@ test("every published HTTP brand link is passed unchanged to the HTTPS-only read
   const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
   db.exec("UPDATE brands SET link='http://legacy.example/promo' WHERE id='A'; UPDATE brands SET link='ftp://unavailable.example/' WHERE id='B'");
   assert.deepEqual(claim(db, now, 2).map(r => [r.brandId, r.url]), [["A", "http://legacy.example/promo"]]);
+});
+
+test("a brand-specific source supersedes its directory link and never exposes an old source or pending result", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
+  const original = "https://a.example/site", custom = "https://publisher.example/a/withdrawals";
+  const sources = time => store.listAdminWithdrawalSources(time, db);
+  assert.deepEqual({ ...sources(now)[0] }, { brandId: "A", brandName: "A", brandUrl: original, customUrl: null,
+    checkedAt: null, recordCount: 0, status: "pending" });
+  const [a, b] = claim(db, now, 2); finish(db, a, [row("old")]); finish(db, b, "unsupported");
+  const inFlight = claim(db, now + minute)[0];
+  store.saveAdminWithdrawalSource("A", custom + "#list", null, now + minute, db);
+  assert.deepEqual(feed(db, now + minute).items, []);
+  assert.equal(finish(db, inFlight, [row("obsolete")], now + minute), false);
+  assert.equal(sources(now + minute)[0].brandUrl, original);
+  assert.equal(sources(now + minute)[0].customUrl, custom);
+  const queued = claim(db, now + minute)[0]; assert.equal(queued.url, custom);
+  assert.equal(sources(now + minute)[0].status, "checking");
+  finish(db, queued, [row("verified", "60.00")], now + minute);
+  assert.deepEqual([sources(now + minute)[0].status, sources(now + minute)[0].checkedAt, sources(now + minute)[0].recordCount],
+    ["ok", now + minute, 1]);
+  assert.equal(feed(db, now + minute).items[0].brandSlug, "a"); assert.doesNotMatch(JSON.stringify(feed(db, now + minute)), /publisher\.example/);
+  db.exec("UPDATE brands SET link='https://changed.example/' WHERE id='A'");
+  assert.equal(feed(db, now + minute).items[0].amount, "60.00");
+  assert.throws(() => store.saveAdminWithdrawalSource("A", null, null, now + minute, db), { status: 409 });
+  store.saveAdminWithdrawalSource("A", custom, null, now + minute, db); // idempotent retry
+  store.saveAdminWithdrawalSource("A", null, custom, now + minute, db);
+  assert.deepEqual(feed(db, now + minute).items, []);
+  assert.equal(claim(db, now + minute)[0].url, "https://changed.example/");
+  assert.equal(sources(now + minute)[1].status, "unsupported");
+});
+
+test("custom source validation, visibility and brand deletion preserve source ownership", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  const save = url => store.saveAdminWithdrawalSource("A", url, null, now, db);
+  for (const bad of ["http://test.example/", "https://127.0.0.1/x", "https://user:pass@test.example/",
+    "https://server.internal/", "https://[::1]/", "file:///tmp/", "https://x.example:444/", "https://x.example/line\nfeed",
+    "https://x.example/" + "q".repeat(2048)]) assert.throws(() => save(bad), { status: 400 });
+  const custom = "https://data.example/records?brand=a"; save(custom);
+  const lease = claim(db)[0];
+  db.exec("UPDATE brands SET published=0 WHERE id='A'");
+  assert.deepEqual(store.listAdminWithdrawalSources(now, db), []);
+  assert.throws(() => store.saveAdminWithdrawalSource("A", null, custom, now, db), { status: 404 });
+  db.exec("UPDATE brands SET published=1 WHERE id='A'");
+  assert.equal(finish(db, lease, [row("old")]), false);
+  const pending = claim(db)[0]; assert.equal(pending.url, custom);
+  db.exec("DELETE FROM brands"); add(db, "A");
+  assert.equal(finish(db, pending, [row("old")]), false);
+  assert.equal(claim(db)[0].url, "https://a.example/site");
 });
 
 test("a directory of 33 active brands can display each provider's five rows in fair source order", t => {

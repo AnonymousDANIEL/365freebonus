@@ -728,6 +728,19 @@ function migrate(db: DatabaseSync) {
   // migration level. Older binaries can still read ordinary scheduled plans.
   const hasColumn = (table: string, field: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
     .some(column => column.name === field);
+  // Publishing new media and checking previously delivered captions have separate leases.
+  if (!hasColumn("telegram_relay_state", "caption_lease_id")) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!hasColumn("telegram_relay_state", "caption_lease_id")) db.exec(`
+        ALTER TABLE telegram_relay_state ADD COLUMN caption_lease_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE telegram_relay_state ADD COLUMN caption_lease_until INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE telegram_relay_state ADD COLUMN next_caption_at INTEGER NOT NULL DEFAULT 0;
+        UPDATE telegram_relay_state SET caption_lease_id=send_lease_id,caption_lease_until=send_lease_until,next_caption_at=next_send_at;
+      `);
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+  }
   const plansTable = "telegram_scheduled_message_plans", deliveriesTable = "telegram_scheduled_message_deliveries";
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='telegram_game_tip_slots'").get()
     || !hasColumn(plansTable, "game_tips_caption_preset_id") || !hasColumn(deliveriesTable, "game_tips_provider")) {
@@ -763,6 +776,15 @@ function migrate(db: DatabaseSync) {
         CREATE INDEX IF NOT EXISTS telegram_scheduled_message_regular_history
           ON telegram_scheduled_message_deliveries(run_at DESC,target_key,id) WHERE game_tips_provider='';
       `);
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+  }
+  if (!hasColumn("telegram_relay_outbox", "album_source_ids")) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!hasColumn("telegram_relay_outbox", "album_source_ids")) {
+        db.exec("ALTER TABLE telegram_relay_outbox ADD COLUMN album_source_ids TEXT NOT NULL DEFAULT ''");
+      }
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }

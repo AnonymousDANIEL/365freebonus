@@ -21,7 +21,7 @@ const features=[
   ['未识别消息跟进','telegramFollowup','TelegramGroupSettings','followup'],
   ['入群审核','telegramJoinGate','TelegramGroupSettings','joinGate'],
 ];
-const panelNames=['TelegramGroupSettings','TelegramScheduledMessages','TelegramHotVideos','PopupNoticeSettings','PasswordSettings','SecureNotes'];
+const panelNames=['TelegramGroupSettings','TelegramScheduledMessages','TelegramHotVideos','PopupNoticeSettings','PasswordSettings','SecureNotes','WithdrawalSourcesSettings'];
 
 // Render the actual navigation with controlled hooks and stub leaf panels. These
 // tests exercise click handlers and rerenders without a login, browser or writes.
@@ -116,6 +116,7 @@ test('brand, website, announcement and security roots remain independently reach
     await h.ready();h.click(h.group());h.click(h.navButton('文案定时'));
     for(const[label,panel,selector]of[
       ['品牌管理',null,node=>node.props['aria-label']==='品牌统计'],
+      ['实时提款','WithdrawalSourcesSettings'],
       ['网站设置',null,node=>node.props.className==='cms-settings-form'],
       ['弹窗公告','PopupNoticeSettings'],
       ['安全笔记','SecureNotes'],

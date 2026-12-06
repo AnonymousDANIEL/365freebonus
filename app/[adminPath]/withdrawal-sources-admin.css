@@ -1,0 +1,14 @@
+.cms-withdrawal-sources .cms-settings-panel > div:first-child > button { margin-top: 12px; }
+.cms-withdrawal-sources .cms-settings-fields { min-width: 0; }
+.cms-withdrawal-sources select {
+  width: 100%; min-height: 42px; padding: 8px 12px; font: inherit;
+  color: var(--cms-text); background: var(--cms-input); border: 1px solid var(--cms-line); border-radius: 7px;
+}
+.cms-withdrawal-summary {
+  margin: 0; padding: 14px; display: grid; gap: 12px 20px; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  background: var(--cms-inset); border: 1px solid var(--cms-line); border-radius: 8px;
+}
+.cms-withdrawal-summary div:first-child { grid-column: 1 / -1; }
+.cms-withdrawal-summary dt { color: var(--cms-muted); font-size: .8rem; }
+.cms-withdrawal-summary dd { margin: 4px 0 0; color: var(--cms-text); overflow-wrap: anywhere; }
+.cms-withdrawal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
