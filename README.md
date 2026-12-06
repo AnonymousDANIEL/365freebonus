@@ -15,11 +15,13 @@ npm run dev
 
 The public directory works without admin configuration. The dashboard requires administrator login at `/login`. The content database is stored in `.data/directory.sqlite` by default.
 
-## Public live withdrawals
+## Live withdrawals
 
 Each brand has a separate withdrawal source in the admin dashboard. The public list shows the brand, amount and any game or studio named on the same withdrawal row. A dash means the source supplied no usable game label. Deposits and member details stay out of the list.
 
-The newest withdrawals detected across all brands appear at the top. New entries found together in one source keep the order shown by that source. Checking the same records again does not move them up.
+The newest withdrawals detected across all brands appear at the top. New entries found together in one source keep the order shown by that source. Checking the same records again does not move them up. The admin dashboard uses this same order within the selected brand. Its preview and expanded list refresh while the page is visible.
+
+Both views show amounts with comma thousands separators and two decimal places, for example `MYR 1,200.50`. The database and API retain the precision provided by the source.
 
 ## Administrator configuration
 

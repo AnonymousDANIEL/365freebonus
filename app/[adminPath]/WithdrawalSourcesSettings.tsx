@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Check, ChevronRight, CircleAlert, Clock3, Database, Link2, LoaderCircle, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { formatWithdrawalAmount } from "../lib/withdrawal-format";
 import type { AdminWithdrawalSource } from "../lib/withdrawal-types";
 import "./withdrawal-sources-admin.css";
 
@@ -32,6 +33,11 @@ const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
 
+function expandableSnapshot(source: AdminWithdrawalSource | undefined) {
+  return source?.customUrl && source.recentRecords?.length && source.recordCount > source.recentRecords.length
+    ? JSON.stringify([source.brandId, source.customUrl, source.verifiedAt, source.recordCount]) : "";
+}
+
 function requestFailure(error: unknown): Feedback {
   return {
     message: error instanceof Error ? error.message : "无法连接服务器，请稍后重试。",
@@ -50,6 +56,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   const [refreshing, setRefreshing] = useState(false);
   const [expanded, setExpanded] = useState<Expanded | null>(null);
   const recordRequest = useRef(0);
+  const openList = useRef<{ brandId: string; url: string | null; key: string } | null>(null);
   const generation = useRef(0);
   const savingRef = useRef(false);
   const source = sources?.find(row => row.brandId === selectedId) ?? sources?.[0];
@@ -60,16 +67,34 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   const available = (sources ?? []).filter(row => row.customUrl && row.recordCount > 0).length;
   const status = source ? statusOf(source) : null;
   const recent = source?.customUrl ? source.recentRecords ?? [] : [];
-  const snapshot = source && recent.length && source.recordCount > recent.length
-    ? JSON.stringify([source.brandId, source.customUrl, source.verifiedAt, source.recordCount]) : "";
+  const snapshot = expandableSnapshot(source);
   const full = snapshot && expanded?.key === snapshot ? expanded : null;
   const displayed = full?.state === "ready" ? full.records : recent;
-  const collapse = () => { recordRequest.current++; setExpanded(null); };
+  const collapse = useCallback(() => { recordRequest.current++; openList.current = null; setExpanded(null); }, []);
   const formatDate = (value: number | null | undefined) => value ? dateFormat.format(value) : "—";
   const discardDraft = (id: string) => setDrafts(old => { const next = { ...old }; delete next[id]; return next; });
   const url = edit?.value ?? source?.customUrl ?? "";
   const conflict = Boolean(edit && edit.expectedUrl !== source?.customUrl);
   const notice = readError ?? feedback;
+
+  const loadRecords = useCallback(async (source: AdminWithdrawalSource, snapshot: string) => {
+    openList.current = { brandId: source.brandId, url: source.customUrl, key: snapshot };
+    const id = ++recordRequest.current;
+    setExpanded({ key: snapshot, state: "loading" });
+    try {
+      const data = await request<FullResult>(api + "?recordsFor=" + encodeURIComponent(source.brandId));
+      if (id !== recordRequest.current) return;
+      if (data.brandId !== source.brandId || data.verifiedAt !== source.verifiedAt || data.records.length !== source.recordCount
+        || source.recentRecords.some((row, i) => row.id !== data.records[i]?.id || row.amount !== data.records[i]?.amount
+          || row.currency !== data.records[i]?.currency || (row.game ?? null) !== (data.records[i]?.game ?? null))) {
+        setExpanded({ key: snapshot, state: "error", feedback: { message: "提款记录已更新，请刷新状态后重新查看。" } });
+        return "changed";
+      }
+      setExpanded({ key: snapshot, state: "ready", records: data.records });
+    } catch (error) {
+      if (id === recordRequest.current) setExpanded({ key: snapshot, state: "error", feedback: requestFailure(error) });
+    }
+  }, [request]);
 
   const refresh = useCallback(async () => {
     if (savingRef.current) return;
@@ -77,38 +102,28 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
     setRefreshing(true);
     try {
       const data = await request<Result>(api);
-      if (generation.current === current) { setSources(data.sources); setReadError(null); }
+      if (generation.current === current) {
+        setSources(data.sources); setReadError(null);
+        const opened = openList.current;
+        if (opened) {
+          const updated = data.sources.find(row => row.brandId === opened.brandId && row.customUrl === opened.url);
+          const nextKey = expandableSnapshot(updated);
+          if (!updated || !nextKey) collapse();
+          else if (nextKey !== opened.key) void loadRecords(updated, nextKey);
+        }
+      }
     } catch (error) {
       if (generation.current === current) setReadError(requestFailure(error));
     } finally {
       if (generation.current === current) setRefreshing(false);
     }
-  }, [request]);
+  }, [request, collapse, loadRecords]);
 
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 30_000);
     return () => { window.clearInterval(timer); generation.current++; recordRequest.current++; };
   }, [refresh]);
-
-  async function loadRecords() {
-    if (!source || !snapshot || full?.state === "loading") return;
-    const id = ++recordRequest.current;
-    setExpanded({ key: snapshot, state: "loading" });
-    try {
-      const data = await request<FullResult>(api + "?recordsFor=" + encodeURIComponent(source.brandId));
-      if (id !== recordRequest.current) return;
-      if (data.brandId !== source.brandId || data.verifiedAt !== source.verifiedAt || data.records.length !== source.recordCount
-        || recent.some((row, i) => row.amount !== data.records[i]?.amount || row.currency !== data.records[i]?.currency || row.occurredAt !== data.records[i]?.occurredAt)) {
-        setExpanded({ key: snapshot, state: "error", feedback: { message: "提款记录已更新，请刷新状态后重新查看。" } });
-        void refresh();
-        return;
-      }
-      setExpanded({ key: snapshot, state: "ready", records: data.records });
-    } catch (error) {
-      if (id === recordRequest.current) setExpanded({ key: snapshot, state: "error", feedback: requestFailure(error) });
-    }
-  }
 
   async function save(nextUrl: string | null) {
     if (!source || savingRef.current || conflict) return;
@@ -211,7 +226,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
         </section>
         <section className="wd-card" aria-labelledby="wd-records-heading">
           <header className="wd-card-head"><div className="wd-heading-group"><span className="wd-section-icon" aria-hidden="true"><Database size={18} /></span>
-            <div><h3 id="wd-records-heading">提款记录</h3><span className="wd-kicker">金额和时间来自已保存的提款来源</span></div></div>
+            <div><h3 id="wd-records-heading">提款记录</h3><span className="wd-kicker">金额和游戏名称来自该品牌的提款来源</span></div></div>
             {(recent.length > 0 || status === "empty") && <span className="wd-record-count">{source.recordCount} 条</span>}
           </header>
           <div className="wd-report">
@@ -225,12 +240,12 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
             </div>
             {recent.length > 0 && <>
               <div className="wd-records-meta"><span>{full?.state === "ready" ? "全部" : "最近"} {displayed.length} 条</span><span>上次成功读取（MYT） {formatDate(source.verifiedAt)}</span></div>
-              <table className="wd-records"><thead><tr><th scope="col">提款金额</th><th scope="col">来源公布时间（MYT）</th></tr></thead>
-                <tbody>{displayed.map((row, index) => <tr key={index}><td><span>{row.currency}</span> {row.amount}</td><td>{row.occurredAt ? formatDate(row.occurredAt) : "来源未提供"}</td></tr>)}</tbody>
+              <table className="wd-records"><thead><tr><th scope="col">提款金额</th><th scope="col">游戏</th></tr></thead>
+                <tbody>{displayed.map(row => <tr key={row.id}><td><span>{row.currency}</span> {formatWithdrawalAmount(row.amount)}</td><td>{row.game || "—"}</td></tr>)}</tbody>
               </table>
               {snapshot && <div className="wd-form-actions">
                 <button type="button" className="cms-secondary" aria-expanded={full?.state === "ready"}
-                  disabled={full?.state === "loading"} onClick={full?.state === "ready" ? collapse : () => void loadRecords()}>
+                  disabled={full?.state === "loading"} onClick={full?.state === "ready" ? collapse : () => void loadRecords(source, snapshot).then(result => { if (result === "changed") void refresh(); })}>
                   {full?.state === "ready" ? "收起记录" : full?.state === "loading" ? "正在读取全部记录…" : `查看全部 ${source.recordCount} 条`}
                 </button>
                 {full?.state === "error" && <p className="wd-records-meta" role="alert">{full.feedback.message}

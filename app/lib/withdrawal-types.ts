@@ -39,6 +39,6 @@ export type AdminWithdrawalSource = {
   checkedAt: number | null;
   verifiedAt: number | null;
   nextCheckAt: number | null;
-  recentRecords: Pick<WithdrawalRecord, "amount" | "currency" | "occurredAt">[];
+  recentRecords: Pick<PublicWithdrawalItem, "id" | "amount" | "currency" | "game" | "occurredAt">[];
   recordCount: number;
 };

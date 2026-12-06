@@ -16,11 +16,14 @@ function compile(path) {
 }
 const images = { exports: {} };
 vm.runInNewContext(compile('../app/lib/image-url.ts'), { module: images, exports: images.exports, URL });
+const formatter = { exports: {} };
+vm.runInNewContext(compile('../app/lib/withdrawal-format.ts'), { module: formatter, exports: formatter.exports });
 const code = compile('../app/components/LiveWithdrawals.tsx');
 function load(react = React, globals = {}) {
   const mod = { exports: {} };
   vm.runInNewContext(code, { module: mod, exports: mod.exports, AbortController, ...globals, require(name) {
     if (name === '../lib/image-url') return images.exports;
+    if (name === '../lib/withdrawal-format') return formatter.exports;
     if (name === 'react') return react;
     if (name.endsWith('.css')) return {};
     return require(name);
@@ -47,6 +50,21 @@ test('server renders the source game, amount and original animated logo', () => 
     assert.ok(localized.includes('<td class="withdrawal-game">JILI</td>'));
     assert.doesNotMatch(localized, /<time|Reported time|Time not published|MYT|Masa dilaporkan|来源公布时间/i);
   }
+});
+
+test('withdrawal amounts use comma thousands groups and two exact decimal places in every language', () => {
+  const examples = [
+    ['0.01', '0.01'], ['31.2', '31.20'], ['999', '999.00'], ['1000', '1,000.00'],
+    ['12345.60', '12,345.60'], ['999999.995', '1,000,000.00'], ['1.005', '1.01'],
+    ['9007199254740993.994', '9,007,199,254,740,993.99'], ['00000031.32', '31.32'],
+  ];
+  for (const [value, display] of examples) {
+    for (const lang of ['EN', 'BM', '中文']) {
+      assert.ok(render({ ...initialFeed, items: [{ ...item, amount: value }] }, lang)
+        .includes('<span>MYR </span>' + display + '</td>'));
+    }
+  }
+  for (const invalid of ['', 'unknown', '12,345.67', '1e3']) assert.equal(formatter.exports.formatWithdrawalAmount(invalid), '—');
 });
 
 test('missing game labels, unsafe artwork, delayed sources and empty status are handled separately', () => {

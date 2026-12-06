@@ -34,6 +34,10 @@ function add(db, id, sortOrder = 0, withdrawalUrl = `https://${id.toLowerCase()}
     .run(id, id, id.toLowerCase(), `https://${id.toLowerCase()}.example/site`, "/api/images/" + "a".repeat(32) + ".gif", sortOrder, withdrawalUrl);
 }
 function row(key, amount = "125.00", occurredAt = null) { return { key, amount, currency: "MYR", occurredAt }; }
+function expectedAdminRow(source, { key, amount, currency, occurredAt, game = null }) {
+  const id = createHash("sha256").update(JSON.stringify([source.brandId, source.url, key])).digest("hex");
+  return { id, amount, currency, occurredAt, game };
+}
 const feed = (db, time = now) => store.getPublicWithdrawalFeed(time, db);
 const claim = (db, time = now, limit = 1) => store.claimWithdrawalSources(limit, time, db);
 const finish = (db, source, outcome, time = now) => store.finishWithdrawalCheck(source, outcome, time, db);
@@ -170,7 +174,7 @@ test("source and brand changes are independent: reconfiguration rejects old work
   const inspected = sources(now + minute)[0];
   assert.deepEqual([inspected.status, inspected.checkedAt, inspected.verifiedAt, inspected.nextCheckAt, inspected.recordCount],
     ["ok", now + minute, now + minute, now + 2 * minute, 1]);
-  assert.deepEqual(inspected.recentRecords, [{ amount: "60.00", currency: "MYR", occurredAt: null }]);
+  assert.deepEqual(inspected.recentRecords, [expectedAdminRow(queued, row("verified", "60.00"))]);
   assert.equal(feed(db, now + minute).items[0].brandSlug, "a"); assert.doesNotMatch(JSON.stringify(feed(db, now + minute)), /publisher\.example/);
   db.exec("UPDATE brands SET link='https://changed-again.example/' WHERE id='A'");
   assert.equal(feed(db, now + minute).items[0].amount, "60.00");
@@ -241,10 +245,16 @@ test("new withdrawals lead globally by discovery, while source reranking, refres
   assert.equal(next.items[2].checkedAt, now); // It left the source's small widget.
   assert.equal(next.items[3].checkedAt, later);
   assert.equal(next.stale, false); assert.ok(next.items.every(r => !r.stale));
-  assert.equal(store.listAdminWithdrawalSources(later, db).find(s => s.brandId === "B").recordCount, 2);
+  const preview = store.listAdminWithdrawalSources(later, db).find(s => s.brandId === "B");
+  assert.equal(preview.recordCount, 3);
+  const byBrand = next.items.filter(r => r.brandName === "B");
+  assert.deepEqual(preview.recentRecords.map(r => r.id), byBrand.map(r => r.id));
+  assert.deepEqual(preview.recentRecords.map(r => r.game), ["LUCKY365","META2","VERTEX2"]);
+  assert.deepEqual(store.getAdminWithdrawalRecords("B",later,db).records, preview.recentRecords);
   const again = later + minute;
   for (const c of claim(db,again,2)) finish(db,c,c.brandId === "B" ? [b1,b2] : [a2,a1],again);
   assert.deepEqual(feed(db,again).items.map(r => r.id), next.items.map(r => r.id));
+  assert.deepEqual(store.getAdminWithdrawalRecords("B",again,db).records, preview.recentRecords);
 });
 
 test("rolling history is bounded, is redacted on read, and an empty or restricted source revokes its older rows", t => {
@@ -260,6 +270,11 @@ test("rolling history is bounded, is redacted on read, and an empty or restricte
   assert.equal(kept.length,100); assert.deepEqual(kept.slice(0,4).map(r=>r.amount),["101.00","102.00","103.00","1.00"]);
   for(const c of claim(db,later+minute,2)) finish(db,c,c.brandId==="A"?[]:"region-restricted",later+minute);
   assert.deepEqual(feed(db,later+minute).items,[]);
+  for (const source of store.listAdminWithdrawalSources(later+minute, db)) {
+    assert.equal(source.recordCount, 0);
+    assert.deepEqual(source.recentRecords, []);
+    assert.deepEqual(store.getAdminWithdrawalRecords(source.brandId,later+minute,db).records, []);
+  }
 });
 
 test("old source snapshots migrate in place; game enrichment preserves first observation and leaves ambiguous no-reference amounts distinct", () => {
@@ -486,8 +501,8 @@ test("each brand's admin preview lists only the first ten publishable amounts in
   finish(db, b, [row("private-other", "123.00")]);
   const [first, second] = store.listAdminWithdrawalSources(now, db);
   assert.equal(first.recordCount,14);
-  assert.deepEqual(first.recentRecords, Array.from({length:10}, (_,i)=>({amount:String(i+1)+".00",currency:"MYR",occurredAt:null})));
-  assert.deepEqual(second.recentRecords, [{amount:"123.00",currency:"MYR",occurredAt:null}]);
+  assert.deepEqual(first.recentRecords, Array.from({length:10}, (_,i)=>expectedAdminRow(a,row("private-account-"+i,String(i+1)+".00"))));
+  assert.deepEqual(second.recentRecords, [expectedAdminRow(b,row("private-other","123.00"))]);
   assert.doesNotMatch(JSON.stringify(first.recentRecords), /private|key|123\.00/);
   const [expired] = store.listAdminWithdrawalSources(now + 24*60*minute+1, db);
   assert.equal(expired.recordCount,0); assert.deepEqual(expired.recentRecords,[]);
@@ -496,9 +511,12 @@ test("each brand's admin preview lists only the first ten publishable amounts in
 test("full admin details return all retained withdrawals beyond the preview, scoped to one brand and redacted", t => {
   const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
   const [a, b] = claim(db, now, 2);
-  const expected = Array.from({ length: 100 }, (_, i) => ({ amount: String(i+1)+".00", currency: "MYR", occurredAt: i < 15 ? now - i*1000 : null }));
+  const sourceRows = Array.from({ length: 100 }, (_, i) => ({ amount: String(i+1)+".00", currency: "MYR", occurredAt: i < 15 ? now - i*1000 : null }));
   // Only the first 100 source rows are retained. The second brand must be invisible in A's details.
-  const input = [...expected.slice(0,15).reverse(), ...expected.slice(15)].map((r,i) => row("private-source-reference-" + i, r.amount, r.occurredAt));
+  const input = [...sourceRows.slice(0,15).reverse(), ...sourceRows.slice(15)].map((r,i) => ({
+    ...row("private-source-reference-" + i, r.amount, r.occurredAt), game: i % 2 ? null : "JILI",
+  }));
+  const expected = input.map(r => expectedAdminRow(a,r));
   assert.equal(finish(db, a, [...input, row("too-many", "723.45")]), true);
   assert.equal(finish(db, b, [row("private-other", "522.14")]), true);
   const details = store.getAdminWithdrawalRecords("A", now, db);
@@ -509,7 +527,7 @@ test("full admin details return all retained withdrawals beyond the preview, sco
   assert.deepEqual(expired.records, []);
   store.saveAdminWithdrawalSource("A", "https://a.example/new-source", a.url, now+minute, db);
   assert.deepEqual(store.getAdminWithdrawalRecords("A", now+minute, db), { brandId:"A", records:[], verifiedAt:null });
-  assert.deepEqual(store.getAdminWithdrawalRecords("B", now+minute, db).records, [{ amount:"522.14",currency:"MYR",occurredAt:null }]);
+  assert.deepEqual(store.getAdminWithdrawalRecords("B", now+minute, db).records, [expectedAdminRow(b,row("private-other","522.14"))]);
 });
 
 test("full admin details distinguish existing unconfigured brands from unavailable directory entries", t => {

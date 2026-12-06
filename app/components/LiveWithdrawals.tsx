@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { isSafeImageUrl } from '../lib/image-url';
+import { formatWithdrawalAmount } from '../lib/withdrawal-format';
 import type { PublicWithdrawalFeed } from '../lib/withdrawal-types';
 import './live-withdrawals.css';
 
@@ -132,7 +133,7 @@ export default function LiveWithdrawals({ initialFeed, lang }: { initialFeed: Pu
               </span>
             </div></th>
             <td className="withdrawal-game">{item.game || '—'}</td>
-            <td className="withdrawal-amount">{item.currency && <span>{item.currency} </span>}{item.amount}</td>
+            <td className="withdrawal-amount">{item.currency && <span>{item.currency} </span>}{formatWithdrawalAmount(item.amount)}</td>
           </tr>)}</tbody>
         </table>
         {feed.items.length > previewSize && <button type="button" className="withdrawal-more" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? t.less : t.more}</button>}

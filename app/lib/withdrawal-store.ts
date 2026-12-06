@@ -112,11 +112,11 @@ export function getWithdrawalSourceCoverage(now = Date.now(), db = getSqlite()):
     COUNT(*) AS published FROM brands b WHERE ${visible}`).get(now) as { configured: number; published: number };
 }
 
-// Both admin views select the same whitelisted fields and apply the same visibility/order rules.
-const adminRecordList = `(SELECT json_group_array(json_object('amount',amount,'currency',currency,'occurredAt',occurred_at))
-           FROM (SELECT r.amount,r.currency,r.occurred_at FROM withdrawal_records r
-             WHERE r.brand_id=s.brand_id AND r.last_seen_at=s.verified_at AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
-             ORDER BY r.occurred_at DESC,r.position,r.id LIMIT ?))`;
+// Count and list the same retained records for the selected brand using the public feed's discovery order.
+const adminRecordFilter = "r.brand_id=s.brand_id AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?";
+const adminRecordList = `(SELECT json_group_array(json_object('id',id,'amount',amount,'currency',currency,'game',game,'occurredAt',occurred_at))
+           FROM (SELECT r.id,r.amount,r.currency,r.game,r.occurred_at FROM withdrawal_records r
+             WHERE ${adminRecordFilter} ORDER BY r.first_seen_at DESC,r.arrival_order DESC LIMIT ?))`;
 
 export function getAdminWithdrawalRecords(brandId: string, now = Date.now(), db = getSqlite()) {
   ensureSchema(db, now);
@@ -137,8 +137,7 @@ export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): 
       SELECT b.id AS brandId,b.name AS brandName,b.link AS brandUrl,b.withdrawal_url AS customUrl,b.sort_order,
         NULLIF(s.verified_at,0) AS verifiedAt,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,
         NULLIF(s.last_checked_at,0) AS checkedAt,
-        (SELECT COUNT(*) FROM withdrawal_records r WHERE r.brand_id=s.brand_id AND r.last_seen_at=s.verified_at AND s.verified_at>=?
-          AND COALESCE(r.occurred_at,r.first_seen_at)>=?) AS recordCount,
+        (SELECT COUNT(*) FROM withdrawal_records r WHERE ${adminRecordFilter}) AS recordCount,
         ${adminRecordList} AS preview
       FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource} WHERE ${visible}
     ) SELECT brandId,brandName,brandUrl,customUrl,customUrl AS effectiveUrl,checkedAt,verifiedAt,recordCount,preview,

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
+import * as withdrawalFormat from "../app/lib/withdrawal-format.ts";
 
 const code = ts.transpileModule(readFileSync(new URL("../app/[adminPath]/WithdrawalSourcesSettings.tsx", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
@@ -21,6 +22,7 @@ function harness(initialSources, getRecords) {
   vm.runInNewContext(code, { module: mod, exports: mod.exports, Error, Intl, document: { hidden: false },
     window: { setInterval(fn) { tick = fn; return 42; }, clearInterval() {} },
     require(name) {
+      if (name === "../lib/withdrawal-format") return withdrawalFormat;
       if (name === "react") return react;
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (name === "lucide-react" || name.endsWith(".css")) return {};
@@ -101,40 +103,62 @@ test("restricted, empty, unsupported and unconfigured sources have distinct resu
   assert.throws(() => h.find("table")); assert.throws(() => h.find("p", "每 1 分钟自动重试"));
 });
 
-test("verified records show real amounts and timestamps only, including retained results after an unsuccessful check", async t => {
+test("verified records show grouped amounts and games, keeping check times separate while polls update the selected brand", async t => {
   const row = { ...brand("first"), customUrl: "https://safe-feed.example/", recordCount: 2, verifiedAt: 1796529600000,
-    recentRecords: [{ amount: "81.50", currency: "MYR", occurredAt: null }, { amount: "11.30", currency: "SGD", occurredAt: 1796529600000 }] };
+    recentRecords: [{ id: "first", amount: "1234567.89", currency: "MYR", game: "JILI", occurredAt: null }, { id: "second", amount: "11.30", currency: "SGD", game: null, occurredAt: 1796529600000 }] };
   const h = harness([{ ...row, status: "ok" }]); t.after(h.cleanup); await h.settle();
-  assert.ok(h.find("td", "81.50")); assert.ok(h.find("td", "SGD"));
-  assert.ok(h.find("td", "来源未提供")); assert.ok(h.find("span", "上次成功读取")); assert.ok(h.find("table"));
+  assert.ok(h.find("td", "1,234,567.89")); assert.ok(h.find("td", "SGD"));
+  assert.ok(h.find("th", "游戏")); assert.ok(h.find("td", "JILI")); assert.ok(h.find("td", "—"));
+  assert.throws(() => h.find("th", "来源公布时间")); assert.ok(h.find("span", "上次成功读取")); assert.ok(h.find("table"));
+  const update = { ...row, status: "ok", verifiedAt: row.verifiedAt + 60_000,
+    recentRecords: [{ id: "new", amount: "1000.00", currency: "MYR", game: "MEGA888", occurredAt: null }, row.recentRecords[0]] };
+  h.replace([update]); await h.refresh();
+  const refreshed = h.find("tbody").children;
+  assert.deepEqual(Array.from(refreshed, tr => tr.props.children[1].props.children), ["MEGA888", "JILI"]);
+  assert.ok(h.find("td", "1,000.00")); assert.equal(refreshed[0].props.children[0].props.children[2], "1,000.00");
   h.replace([{ ...row, status: "failed" }]); await h.refresh();
-  assert.ok(h.find("p", "未能完成读取")); assert.ok(h.find("td", "81.50"));
+  assert.ok(h.find("p", "未能完成读取")); assert.ok(h.find("td", "1,234,567.89"));
   h.change("search", "nobody"); assert.ok(h.find("p", "没有匹配的品牌"));
 });
 
-const rows = Array.from({ length: 13 }, (_, i) => ({ amount: `51${String(i).padStart(2, "0")}.90`, currency: "MYR", occurredAt: null }));
+const rows = Array.from({ length: 13 }, (_, i) => ({ id: "wd-" + i, game: "Studio " + i, amount: `51${String(i).padStart(2, "0")}.90`, currency: "MYR", occurredAt: null }));
 const withRecords = id => ({ ...brand(id), customUrl: "https://feeds.example/" + id, status: "ok",
   recordCount: rows.length, recentRecords: rows.slice(0, 10), verifiedAt: 1680000000000 });
 
 test("full records load only on demand and can be collapsed back to the ten-row preview", async t => {
   const a = withRecords("A/B");
   const h = harness([a], id => ({ brandId: id, verifiedAt: a.verifiedAt, records: rows })); t.after(h.cleanup); await h.settle();
-  assert.equal(h.calls.length, 1); assert.throws(() => h.find("td", "5112.90"));
-  await h.click("查看全部 13 条"); assert.ok(h.find("td", "5112.90"));
+  assert.equal(h.calls.length, 1); assert.throws(() => h.find("td", "5,112.90"));
+  await h.click("查看全部 13 条"); assert.ok(h.find("td", "5,112.90"));
   assert.equal(h.calls[1].path, "/api/admin/withdrawal-sources?recordsFor=A%2FB");
-  await h.click("收起记录"); assert.throws(() => h.find("td", "5112.90")); assert.ok(h.find("td", "5109.90"));
+  await h.click("收起记录"); assert.throws(() => h.find("td", "5,112.90")); assert.ok(h.find("td", "5,109.90"));
+});
+
+test("an expanded list stays open and refreshes new amounts and games on the next poll", async t => {
+  let source = withRecords("Current"), all = rows;
+  const h = harness([source], () => ({ brandId: source.brandId, verifiedAt: source.verifiedAt, records: all }));
+  t.after(h.cleanup); await h.settle(); await h.click("查看全部 13 条");
+  assert.ok(h.find("td", "Studio 12")); await h.refresh();
+  assert.equal(h.calls.filter(c => c.path.includes("?recordsFor=")).length, 1);
+  const top = { id: "new", game: "MEGA888", amount: "999.00", currency: "MYR", occurredAt: null };
+  all = [top, ...rows]; source = { ...source, verifiedAt: source.verifiedAt + 60_000, recordCount: all.length, recentRecords: all.slice(0, 10) };
+  h.replace([source]); await h.refresh();
+  assert.ok(h.find("button", "收起记录")); assert.ok(h.find("td", "5,112.90")); assert.ok(h.find("td", "999.00"));
+  assert.deepEqual(Array.from(h.find("tbody").children, tr => tr.props.children[1].props.children), all.map(r => r.game));
 });
 
 test("a late full-list response cannot cross brands or appear on a different verified snapshot", async t => {
-  const a = withRecords("Brand A"), b = withRecords("Brand B"); let complete;
-  const h = harness([a, b], () => new Promise(resolve => { complete = resolve; })); t.after(h.cleanup); await h.settle();
+  const a = withRecords("Brand A"), b = withRecords("Brand B"), pending = [];
+  const h = harness([a, b], () => new Promise(resolve => { pending.push(resolve); })); t.after(h.cleanup); await h.settle();
   await h.click("查看全部 13 条"); assert.equal(h.find("button", "正在读取全部记录").disabled, true);
-  await h.click("Brand B"); complete({ brandId: a.brandId, verifiedAt: a.verifiedAt, records: rows }); await h.settle();
-  assert.throws(() => h.find("td", "5112.90")); await h.click("Brand A"); assert.throws(() => h.find("td", "5112.90"));
+  await h.click("Brand B"); pending.shift()({ brandId: a.brandId, verifiedAt: a.verifiedAt, records: rows }); await h.settle();
+  assert.throws(() => h.find("td", "5,112.90")); await h.click("Brand A"); assert.throws(() => h.find("td", "5,112.90"));
   await h.click("查看全部 13 条");
   h.replace([{ ...a, verifiedAt: a.verifiedAt + 60000 }, b]); await h.refresh();
-  complete({ brandId: a.brandId, verifiedAt: a.verifiedAt, records: rows }); await h.settle();
-  assert.throws(() => h.find("td", "5112.90")); assert.ok(h.find("td", "5109.90"));
+  pending.shift()({ brandId: a.brandId, verifiedAt: a.verifiedAt, records: rows }); await h.settle();
+  assert.throws(() => h.find("td", "5,112.90")); assert.ok(h.find("td", "5,109.90"));
+  pending.shift()({ brandId: a.brandId, verifiedAt: a.verifiedAt + 60_000, records: rows }); await h.settle();
+  assert.ok(h.find("td", "5,112.90")); assert.ok(h.find("button", "收起记录"));
 });
 
 test("full-list errors keep the preview and provide an auth handoff; mismatched replies are never shown", async t => {
@@ -143,7 +167,7 @@ test("full-list errors keep the preview and provide an auth handoff; mismatched 
     if (forbidden) throw Object.assign(new Error("登录已失效"), { status: 401 });
     return { brandId: "Brand B", verifiedAt: a.verifiedAt, records: rows };
   }); t.after(h.cleanup); await h.settle();
-  await h.click("查看全部 13 条"); assert.ok(h.find("td", "5100.90")); assert.ok(h.find("a", "重新登入"));
-  assert.throws(() => h.find("td", "5112.90")); forbidden = false;
-  await h.click("查看全部 13 条"); assert.ok(h.find("p", "提款记录已更新")); assert.throws(() => h.find("td", "5112.90"));
+  await h.click("查看全部 13 条"); assert.ok(h.find("td", "5,100.90")); assert.ok(h.find("a", "重新登入"));
+  assert.throws(() => h.find("td", "5,112.90")); forbidden = false;
+  await h.click("查看全部 13 条"); assert.ok(h.find("p", "提款记录已更新")); assert.throws(() => h.find("td", "5,112.90"));
 });

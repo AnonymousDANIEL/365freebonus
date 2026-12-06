@@ -67,7 +67,7 @@ test("private source settings require a signed-in administrator and same-origin 
   assert.deepEqual([cleared.status, cleared.effectiveUrl, cleared.brandUrl], ["unconfigured", null, "https://alpha.example/"]);
 });
 
-test("the private details endpoint returns only the selected brand's entire current snapshot", async () => {
+test("the private details endpoint returns only the selected brand's retained records and safe game names", async () => {
   const details = query => routes.GET(new Request(endpoint + query));
   auth.user = null;
   assert.equal((await details("?recordsFor=")).status, 401);
@@ -79,15 +79,32 @@ test("the private details endpoint returns only the selected brand's entire curr
   const cleared = await details("?recordsFor=alpha");
   assert.equal(cleared.status, 200);
   assert.deepEqual(await cleared.json(), { brandId: "alpha", verifiedAt: null, records: [] });
-  const store = require(path.join(root, "app/lib/withdrawal-store.js")), now = Date.now();
+  const store = require(path.join(root, "app/lib/withdrawal-store.js")), now = Date.now() - 2 * 60_000;
   store.saveAdminWithdrawalSource("alpha", input.url, null, now, db);
   const [claim] = store.claimWithdrawalSources(1, now, db);
-  const rows = Array.from({ length: 12 }, (_, i) => ({ key: "private-" + i, amount: (i + 1) + ".20", currency: "MYR", occurredAt: null }));
+  const rows = Array.from({ length: 12 }, (_, i) => ({ key: "private-" + i, amount: (i + 1) + ".20", currency: "MYR", occurredAt: null, game: i === 3 ? "MEMBER private ID" : "JILI" }));
   store.finishWithdrawalCheck(claim, rows, now, db);
   const res = await details("?recordsFor=alpha");
   assert.equal(res.status, 200); assert.equal(res.headers.get("cache-control"), "no-store");
   assert.equal((await (await details("")).json()).sources[0].recentRecords.length, 10);
-  assert.deepEqual(await res.json(), { brandId: "alpha", records: rows.map(({ key, ...rest }) => rest), verifiedAt: now });
+  const payload = await res.json();
+  assert.equal(payload.brandId, "alpha"); assert.equal(payload.verifiedAt, now);
+  assert.ok(payload.records.every(record => /^[a-f0-9]{64}$/.test(record.id)));
+  assert.deepEqual(payload.records.map(({id, ...record}) => record),
+    rows.map(({ key, game, ...rest }, i) => ({ ...rest, game: i === 3 ? null : "JILI" })));
+  assert.doesNotMatch(JSON.stringify(payload), /MEMBER|private-|feed\.example|legacyKey|first_seen_at|arrival_order/);
+
+  const later = now + 60_000;
+  const [again] = store.claimWithdrawalSources(1, later, db);
+  store.finishWithdrawalCheck(again, [rows[4], { key: "new", currency: "MYR", amount: "1000.00", occurredAt: null, game: "META2" }], later, db);
+  const updated = await (await details("?recordsFor=alpha")).json();
+  assert.equal(updated.verifiedAt, later);
+  assert.equal(updated.records[0].game, "META2");
+  assert.equal(updated.records[0].amount, "1000.00");
+  assert.deepEqual(updated.records.slice(1), payload.records);
+  const overview = (await (await details("")).json()).sources[0];
+  assert.equal(overview.recordCount, 13);
+  assert.deepEqual(overview.recentRecords, updated.records.slice(0,10));
   db.exec("UPDATE brands SET published=0 WHERE id='alpha'");
   assert.equal((await details("?recordsFor=alpha")).status, 404);
 });
