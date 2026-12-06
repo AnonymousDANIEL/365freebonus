@@ -15,7 +15,7 @@ export function startWithdrawalWorker() {
   }
   async function refresh(claim: WithdrawalClaim) {
     try {
-      const records = await readBrandWithdrawals(claim.url);
+      const records = await readBrandWithdrawals(claim.fetchUrl);
       finishWithdrawalCheck(claim, records ?? "unsupported");
     } catch (error) {
       try { finishWithdrawalCheck(claim, error instanceof WithdrawalRegionRestrictedError ? "region-restricted" : "failed"); }

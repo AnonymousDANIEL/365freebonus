@@ -241,3 +241,18 @@ test("only completed withdrawals count when a mixed widget supplies transaction 
   const rows = await renderedTableRead(homepageWidget({ body }));
   assert.deepEqual(rows.map(row => row.amount), ["56.05", "25.88"]);
 });
+
+test("region-denial diagnostics distinguish the homepage, an exact link and the widget without exposing paths or queries", async () => {
+  const denied = "<h1>This site is not available in your country.</h1>";
+  for (const [start, bodies, expected] of [
+    ["https://brand.example/", [denied], "on homepage"],
+    ["https://brand.example/RF123?ref=private", [denied], "on source page"],
+    ["https://brand.example/", [html, denied], "on withdrawal feed"],
+  ]) {
+    const messages = [];
+    const read = createWithdrawalReader(async url => ({ url, contentType: "text/html", text: bodies.shift() }), Date.now,
+      (host, message) => messages.push([host, message]));
+    await assert.rejects(read(start), /restricts this region/);
+    assert.deepEqual(messages, [["brand.example", "provider restricts this region " + expected]]);
+  }
+});

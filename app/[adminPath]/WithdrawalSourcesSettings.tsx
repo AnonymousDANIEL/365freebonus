@@ -96,7 +96,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
     <div className="cms-settings-panel">
       <div>
         <h2 id="cms-withdrawal-sources-title">提款来源网址</h2>
-        <p>提款记录显示在品牌主页时，直接使用主页网址即可。留空时使用品牌原有网址。如果记录显示在其他公开页面，可以填入该页网址。</p>
+        <p>留空时会使用品牌网址。如果网址带有 /RF123 这类推广编号，系统会检查同一品牌的主页。你也可以填写其他公开提款页面的网址。</p>
         <button type="button" className="cms-secondary" disabled={refreshing || saving} onClick={() => void refresh()}>
           <RefreshCw size={15} className={refreshing ? "cms-spin" : undefined} />刷新状态
         </button>
@@ -113,12 +113,12 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
           </select>
         </label>
         <dl className="cms-withdrawal-summary">
-          <div><dt>当前使用{source.customUrl ? "自定义网址" : "品牌网址"}</dt><dd>{source.customUrl || source.brandUrl || "未设置"}</dd></div>
+          <div><dt>实际检查网址{source.customUrl ? "（自定义）" : ""}</dt><dd>{source.effectiveUrl || "未设置"}</dd></div>
           <div><dt>识别状态</dt><dd>{labels[source.status]}</dd></div>
-          <div><dt>提款记录</dt><dd>{source.recordCount} 条</dd></div>
+          <div><dt>提款记录</dt><dd>{source.status === "restricted" ? "未能读取" : source.recordCount + " 条"}</dd></div>
           <div><dt>最近检查（MYT）</dt><dd>{source.checkedAt === null ? "尚未检查" : dateFormat.format(source.checkedAt)}</dd></div>
         </dl>
-        {source.status === "restricted" && <p>品牌网站限制了服务器所在地区的访问。这次未能读取提款列表，无法判断品牌是否有提款。</p>}
+        {source.status === "restricted" && <p>品牌网站限制了服务器所在地区的访问。这次未能读取提款列表。请向品牌方索取允许本服务器读取的官方提款数据网址，或请品牌方开放访问。</p>}
         <label>自定义提款来源网址
           <input type="url" inputMode="url" maxLength={2048} autoComplete="off" spellCheck={false} disabled={saving}
             value={url} placeholder="https://…" onChange={event => {

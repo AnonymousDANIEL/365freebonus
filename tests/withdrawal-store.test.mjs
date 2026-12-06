@@ -128,7 +128,7 @@ test("a brand-specific source supersedes its directory link and never exposes an
   const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
   const original = "https://a.example/site", custom = "https://publisher.example/a/withdrawals";
   const sources = time => store.listAdminWithdrawalSources(time, db);
-  assert.deepEqual({ ...sources(now)[0] }, { brandId: "A", brandName: "A", brandUrl: original, customUrl: null,
+  assert.deepEqual({ ...sources(now)[0] }, { brandId: "A", brandName: "A", brandUrl: original, customUrl: null, effectiveUrl: original,
     checkedAt: null, recordCount: 0, status: "pending" });
   const [a, b] = claim(db, now, 2); finish(db, a, [row("old")]); finish(db, b, "unsupported");
   const inFlight = claim(db, now + minute)[0];
@@ -248,6 +248,7 @@ test("one worker continues serving other brands when a source is slow or fails a
   const db = database(); t.after(() => db.close());
   t.after(() => { delete globalThis.brandWithdrawalWorkerStarted; });
   for (const name of ["A", "B", "C", "D"]) add(db, name);
+  db.exec("UPDATE brands SET link='https://a.example/RF363626975' WHERE id='A'");
   const originalClaim = store.claimWithdrawalSources, originalFinish = store.finishWithdrawalCheck;
   t.mock.method(store, "claimWithdrawalSources", n => originalClaim(n, now, db));
   t.mock.method(store, "finishWithdrawalCheck", (claim, result) => originalFinish(claim, result, now, db));
@@ -275,9 +276,68 @@ test("one worker continues serving other brands when a source is slow or fails a
   await settle();
   assert.equal(reads.mock.callCount(), 4);
   assert.deepEqual(feed(db).items.map(r => r.brandName), ["C"]);
-  pending.get(sourceUrl("a")).reject(new source.WithdrawalRegionRestrictedError());
+  assert.equal(pending.has("https://a.example/RF363626975"), false);
+  pending.get("https://a.example/").reject(new source.WithdrawalRegionRestrictedError());
   pending.get(sourceUrl("d")).resolve([]);
   await settle();
   assert.equal(feed(db).restrictedSources, 1);
   interval(); assert.equal(reads.mock.callCount(), 4);
+});
+
+test("RF referral is homepage-only for automatic checks; explicit identical sources revoke old claims", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  const referral = "https://brand.example/rF363626975/?tracking=abc", root = "https://brand.example/";
+  db.prepare("UPDATE brands SET link=? WHERE id='A'").run(referral);
+  const admin = () => store.listAdminWithdrawalSources(now, db)[0];
+  assert.deepEqual([admin().brandUrl, admin().effectiveUrl, admin().customUrl], [referral, root, null]);
+  const [first] = claim(db);
+  assert.deepEqual([first.url, first.fetchUrl], [referral, root]);
+  store.saveAdminWithdrawalSource("A", referral, null, now, db);
+  assert.equal(finish(db, first, [row("from home")]), false);
+  assert.equal(admin().effectiveUrl, referral);
+  const [second] = claim(db);
+  assert.deepEqual([second.url, second.fetchUrl], [referral, referral]);
+  finish(db, second, [row("from explicit page")]);
+  const [late] = claim(db, now + minute);
+  store.saveAdminWithdrawalSource("A", null, referral, now + minute, db);
+  assert.equal(finish(db, late, [row("late")], now + minute), false);
+  assert.equal(feed(db, now + minute).items.length, 0);
+  assert.equal(claim(db, now + minute)[0].fetchUrl, root);
+  assert.equal(admin().brandUrl, referral);
+});
+
+test("tenant pages, non-RF paths and query-only referrals stay on the configured document", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  for (const extra of ["/merchant/RF123", "/RF123/tenant", "/RF12X", "/?code=RF123", "/tenant/../RF123"]) {
+    const link = "https://tenant.example" + extra;
+    db.prepare("UPDATE brands SET link=? WHERE id='A'").run(link);
+    assert.equal(store.listAdminWithdrawalSources(now, db)[0].effectiveUrl, link);
+    assert.equal(claim(db)[0].fetchUrl, link);
+  }
+});
+
+test("rollout immediately rechecks old RF snapshots once and preserves unrelated and custom sources", () => {
+  const file = path.join(fixture, "referral-upgrade.sqlite"), old = database(file);
+  const referral = "https://brand.example/RF12345";
+  try {
+    for (const id of ["A","B","C"]) add(old, id);
+    old.prepare("UPDATE brands SET link=? WHERE id IN ('A','C')").run(referral);
+    store.saveAdminWithdrawalSource("C", referral, null, now, old);
+    for (const src of claim(old, now, 3)) finish(old, src, src.brandId === "A" ? "region-restricted" : [row(src.brandId)], now);
+    // Simulate the deployed older schema and durable results on the raw referral.
+    old.exec("DROP TRIGGER withdrawal_reset_brand_source_v2");
+    assert.equal(feed(old).restrictedSources, 1);
+  } finally { old.close(); }
+  const next = database(file);
+  try {
+    const [a, ...rest] = claim(next);
+    assert.equal(a.fetchUrl, "https://brand.example/"); assert.deepEqual(rest, []);
+    assert.deepEqual(feed(next).items.map(x => x.brandName), ["B", "C"]);
+    assert.equal(store.listAdminWithdrawalSources(now, next).find(x => x.brandId === "C").effectiveUrl, referral);
+    finish(next, a, "region-restricted", now);
+  } finally { next.close(); }
+  const again = database(file);
+  try {
+    assert.deepEqual(claim(again), []); assert.equal(feed(again).restrictedSources, 1);
+  } finally { again.close(); }
 });

@@ -7,7 +7,7 @@ import ts from "typescript";
 const code = ts.transpileModule(readFileSync(new URL("../app/[adminPath]/WithdrawalSourcesSettings.tsx", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
-const brand = id => ({ brandId: id, brandName: id, brandUrl: `https://${id}.example.com/`, customUrl: null, status: "pending", checkedAt: null, recordCount: 0 });
+const brand = id => ({ brandId: id, brandName: id, brandUrl: `https://${id}.example.com/`, customUrl: null, effectiveUrl: `https://${id}.example.com/`, status: "pending", checkedAt: null, recordCount: 0 });
 function harness(initialSources) {
   const hooks = [], calls = [], jsx = (type, props) => ({ type, props });
   let cursor, tree, tick, mount, cleanup, serverRows = initialSources;
@@ -89,7 +89,17 @@ test("the admin distinguishes a regional block from a confirmed empty public lis
   const row = brand("one"), h = harness([{ ...row, status: "restricted" }]);
   t.after(h.cleanup); await h.settle();
   assert.ok(h.find("p", "这次未能读取提款列表"));
+  assert.ok(h.find("dd", "未能读取"));
   h.replace([{ ...row, status: "empty" }]); await h.refresh();
   assert.ok(h.find("dd", "来源暂无提款记录"));
+  assert.ok(h.find("dd", "0 条"));
   assert.throws(() => h.find("p", "这次未能读取提款列表"));
+});
+
+test("the admin displays the URL the checker really uses, independently of the brand visit link", async t => {
+  const row = { ...brand("one"), brandUrl: "https://one.example.com/RF1234", effectiveUrl: "https://one.example.com/" };
+  const h = harness([row]); t.after(h.cleanup); await h.settle();
+  assert.equal(h.find("dd", "https://one.example.com/").children, row.effectiveUrl);
+  h.replace([{ ...row, customUrl: row.brandUrl, effectiveUrl: row.brandUrl }]); await h.refresh();
+  assert.equal(h.find("dd", "https://one.example.com/").children, row.brandUrl);
 });

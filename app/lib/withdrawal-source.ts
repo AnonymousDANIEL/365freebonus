@@ -53,7 +53,9 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
         return null;
       }
       if (regionDenial(home.text)) {
-        report?.(page.hostname, "provider restricts this region");
+        const landing = new URL(home.url);
+        report?.(page.hostname, landing.pathname === "/" && !landing.search
+          ? "provider restricts this region on homepage" : "provider restricts this region on source page");
         throw new WithdrawalRegionRestrictedError("Withdrawal source restricts this region");
       }
       const html = ["text/html", "application/xhtml+xml"].includes(home.contentType);
@@ -87,7 +89,7 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
     } catch (error) {
       // Permissions, merchant or widget configuration can change. Rediscover before the next retry.
       widgets.delete(page.href);
-      report?.(page.hostname, error instanceof WithdrawalRegionRestrictedError ? "provider restricts this region" : "withdrawal widget unavailable");
+      report?.(page.hostname, error instanceof WithdrawalRegionRestrictedError ? "provider restricts this region on withdrawal feed" : "withdrawal widget unavailable");
       throw error;
     }
   };
