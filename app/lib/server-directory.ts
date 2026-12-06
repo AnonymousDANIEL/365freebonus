@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { normalizeWithdrawalSourceUrl } from "./withdrawal-fetch";
 import { getSqlite } from "./sqlite";
 import { publicBrandDetailPath } from "./public-brand-pages";
-import { defaultSettings, seedBrands, DEFAULT_PROMOTION_DAYS, PROMOTION_DAY_MS, PROMOTION_START_GRACE_MS, effectiveBrandCategory, isBrandPublished, normalizeBrandCategory, isSafeSocialUrl, isValidPromotionStart, PromotionValidationError, SettingsValidationError, type Brand, type BrandCategory, type SiteSettings, type DirectoryData } from "./directory";
+import { defaultSettings, seedBrands, DEFAULT_PROMOTION_DAYS, PROMOTION_DAY_MS, PROMOTION_START_GRACE_MS, effectiveBrandCategory, isBrandPublished, normalizeBrandCategory, isSafeSocialUrl, isValidPromotionStart, PromotionValidationError, SettingsValidationError, type ManagedBrand, type Brand, type BrandCategory, type SiteSettings, type DirectoryData } from "./directory";
 
 const brandColumns = "id, name, slug, category, tagline, description, color, icon, image_url AS imageUrl, featured, published, sort_order AS sortOrder, link, promotion_days AS promotionDays, promotion_expires_at AS promotionExpiresAt, promotion_starts_at AS promotionStartsAt, publish_at AS publishAt";
 const publicBrandVisibility = "published = 1 AND (publish_at IS NULL OR publish_at <= ?)";
@@ -51,7 +52,7 @@ export async function readDirectory(includeDrafts = false, now = Date.now(), adm
   const settings = db.prepare(`SELECT ${settingsColumns} FROM site_settings WHERE id = 'primary'`).get();
   if (!settings) throw new Error("Website settings could not be loaded.");
   const where = includeDrafts ? "" : `WHERE ${publicBrandVisibility}`;
-  const rows = db.prepare(`SELECT ${brandColumns} FROM brands ${where} ORDER BY sort_order, name`).all(...(includeDrafts ? [] : [now]));
+  const rows = db.prepare(`SELECT ${brandColumns}${includeDrafts ? ", withdrawal_url AS withdrawalUrl" : ""} FROM brands ${where} ORDER BY sort_order, name`).all(...(includeDrafts ? [] : [now]));
   const brands = rows.map(asBrand);
   const savedSettings = asSettings(settings);
   const visibleSettings = includeDrafts ? savedSettings : {
@@ -95,7 +96,19 @@ export type BrandWriteInput = Omit<Brand, "id" | "category" | "promotionDays" | 
   promotionDays?: number | null;
   promotionExpiresAt?: number | null;
   autoPublishAtStart?: boolean;
+  withdrawalSourceChange?: { url: string | null; expectedUrl: string | null };
 };
+
+export class BrandWithdrawalConflictError extends Error {}
+
+function sourceAfterChange(current: string | null, change: BrandWriteInput["withdrawalSourceChange"]): string | null {
+  if (change === undefined) return current;
+  let next: string | null;
+  try { next = normalizeWithdrawalSourceUrl(change.url); }
+  catch { throw new SettingsValidationError("请输入有效的公开 HTTPS 提款来源网址。"); }
+  if (next !== current && change.expectedUrl !== current) throw new BrandWithdrawalConflictError("提款来源已更改，请重新载入后再编辑。");
+  return next;
+}
 
 function promotionDuration(input: number | null | undefined, fallback: number): number {
   if (input === null || input === undefined) return fallback;
@@ -121,32 +134,36 @@ function enqueuePromotion(db: ReturnType<typeof getSqlite>, brandId: string, now
   `).run(brandId, randomUUID(), now);
 }
 
-export function createBrand(input: BrandWriteInput & { id: string }, now = Date.now()): Brand {
+export function createBrand(input: BrandWriteInput & { id: string }, now = Date.now()): ManagedBrand {
   const db = initializeDirectory();
   const category = normalizeBrandCategory(input.category);
   const promotionDays = category === "All" ? null : promotionDuration(input.promotionDays, DEFAULT_PROMOTION_DAYS);
   const promotionStartsAt = category === "All" ? null : promotionStart(input.promotionStartsAt, null, now, input.autoPublishAtStart === true);
   // Derive the deadline from the accepted start and duration.
   const promotionExpiresAt = promotionDays === null ? null : (promotionStartsAt ?? now) + promotionDays * PROMOTION_DAY_MS;
-  const { autoPublishAtStart, ...details } = input;
+  const { autoPublishAtStart, withdrawalSourceChange, ...details } = input;
+  const withdrawalUrl = sourceAfterChange(null, withdrawalSourceChange);
   const publishAt = autoPublishAtStart === true && promotionStartsAt !== null ? promotionStartsAt : null;
   const brand: Brand = { ...details, category, promotionDays, promotionStartsAt, promotionExpiresAt, publishAt, published: input.published || publishAt !== null };
   db.exec("BEGIN IMMEDIATE");
   try {
     db.prepare("INSERT INTO brands (id, name, slug, category, tagline, description, color, icon, image_url, featured, published, sort_order, link, promotion_days, promotion_expires_at, promotion_starts_at, publish_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(...brandValues(brand));
+    if (withdrawalUrl !== null) db.prepare("UPDATE brands SET withdrawal_url=? WHERE id=?").run(withdrawalUrl, brand.id);
     if (category !== "All") enqueuePromotion(db, brand.id, now);
     db.exec("COMMIT");
-    return brand;
+    return { ...brand, withdrawalUrl };
   } catch (error) { db.exec("ROLLBACK"); throw error; }
 }
 
-export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()): Brand | null {
+export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()): ManagedBrand | null {
   const db = initializeDirectory();
   db.exec("BEGIN IMMEDIATE");
   try {
-    const row = db.prepare(`SELECT ${brandColumns} FROM brands WHERE id=?`).get(id);
+    const row = db.prepare(`SELECT ${brandColumns}, withdrawal_url AS withdrawalUrl FROM brands WHERE id=?`).get(id);
     if (!row) { db.exec("COMMIT"); return null; }
     const previous = asBrand(row);
+    const currentUrl = typeof row.withdrawalUrl === "string" ? row.withdrawalUrl : null;
+    const withdrawalUrl = sourceAfterChange(currentUrl, input.withdrawalSourceChange);
     const category = normalizeBrandCategory(input.category);
     const promotionDays = category === "All" ? null : promotionDuration(input.promotionDays, previous.promotionDays ?? DEFAULT_PROMOTION_DAYS);
     const previousStart = previous.promotionStartsAt ?? null;
@@ -160,7 +177,7 @@ export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()
     let promotionExpiresAt = previous.promotionExpiresAt;
     if (promotionDays === null) promotionExpiresAt = null;
     else if (assignmentChanged || durationChanged) promotionExpiresAt = (promotionStartsAt ?? now) + promotionDays * PROMOTION_DAY_MS;
-    const { autoPublishAtStart, ...details } = input;
+    const { autoPublishAtStart, withdrawalSourceChange, ...details } = input;
     const previousPublishAt = previous.publishAt ?? null;
     const wasPublic = isBrandPublished(previous, now);
     const wasWaiting = previous.published && !wasPublic;
@@ -178,6 +195,7 @@ export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()
     // Reading and updating under one SQLite write lock makes repeated identical
     // requests preserve the first deadline, including retries after expiry.
     db.prepare("UPDATE brands SET name=?, slug=?, category=?, tagline=?, description=?, color=?, icon=?, image_url=?, featured=?, published=?, sort_order=?, link=?, promotion_days=?, promotion_expires_at=?, promotion_starts_at=?, publish_at=? WHERE id=?").run(...brandValues(brand).slice(1), id);
+    if (currentUrl !== withdrawalUrl) db.prepare("UPDATE brands SET withdrawal_url=? WHERE id=?").run(withdrawalUrl, id);
     if (category === "All") db.prepare("DELETE FROM telegram_promotion_outbox WHERE brand_id=?").run(id);
     else if (assignmentChanged || reactivated) enqueuePromotion(db, id, now);
     else if (!previous.published && published) {
@@ -187,7 +205,7 @@ export function updateBrand(id: string, input: BrandWriteInput, now = Date.now()
       db.prepare("UPDATE telegram_promotion_outbox SET created_at=? WHERE brand_id=?").run(now, id);
     }
     db.exec("COMMIT");
-    return brand;
+    return { ...brand, withdrawalUrl };
   } catch (error) { db.exec("ROLLBACK"); throw error; }
 }
 

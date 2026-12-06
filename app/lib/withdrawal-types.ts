@@ -31,8 +31,11 @@ export type AdminWithdrawalSource = {
   brandName: string;
   brandUrl: string;
   customUrl: string | null;
-  effectiveUrl: string;
-  status: "pending" | "checking" | "ok" | "empty" | "unsupported" | "restricted" | "failed";
+  effectiveUrl: string | null;
+  status: "unconfigured" | "pending" | "checking" | "ok" | "empty" | "unsupported" | "restricted" | "failed";
   checkedAt: number | null;
+  verifiedAt: number | null;
+  nextCheckAt: number | null;
+  recentRecords: Pick<WithdrawalRecord, "amount" | "currency" | "occurredAt">[];
   recordCount: number;
 };

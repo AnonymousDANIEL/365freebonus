@@ -30,7 +30,13 @@ export const brandInput = z.object({
   published: z.boolean(),
   sortOrder: z.number().int().min(0).max(99999),
   link: safeUrl,
-}).strict();
+  // Older clients echo their complete read model; a source is writable only via the explicit change below.
+  withdrawalUrl: z.string().max(2048).nullable().optional(),
+  withdrawalSourceChange: z.object({
+    url: z.string().trim().min(1).max(2048).nullable(),
+    expectedUrl: z.string().max(2048).nullable(),
+  }).strict().optional(),
+}).strict().transform(({ withdrawalUrl: _readOnlySource, ...input }) => input);
 
 export const settingsInput = z.object({
   name: z.string().trim().min(1).max(40),

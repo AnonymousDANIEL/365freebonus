@@ -788,6 +788,14 @@ function migrate(db: DatabaseSync) {
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
+  // The brand editor may open before the withdrawal worker initializes.
+  if (!hasColumn("brands", "withdrawal_url")) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!hasColumn("brands", "withdrawal_url")) db.exec("ALTER TABLE brands ADD COLUMN withdrawal_url TEXT");
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+  }
   migrated.add(db);
 }
 

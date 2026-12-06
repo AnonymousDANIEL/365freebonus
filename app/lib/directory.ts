@@ -30,6 +30,9 @@ export type Brand = {
   detailPath?: string;
 };
 
+/** Returned only by the authenticated brand admin API. */
+export type ManagedBrand = Brand & { withdrawalUrl: string | null };
+
 export function isValidPromotionStart(value: unknown): value is number {
   // Leave enough room for a 365-day duration inside the JavaScript Date range.
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000 - 365 * PROMOTION_DAY_MS;

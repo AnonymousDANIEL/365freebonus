@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { listAdminWithdrawalSources, saveAdminWithdrawalSource, WithdrawalSettingsError } from "../../../lib/withdrawal-store";
+import { getAdminWithdrawalRecords, listAdminWithdrawalSources, saveAdminWithdrawalSource, WithdrawalSettingsError } from "../../../lib/withdrawal-store";
 import { ApiError, apiError, authorizeAdmin, jsonBody } from "../_security";
 
 export const runtime = "nodejs";
@@ -15,9 +15,20 @@ function sourceList() {
   return Response.json({ sources: listAdminWithdrawalSources() }, { headers: { "Cache-Control": "no-store" } });
 }
 
+function sourceError(error: unknown) {
+  return apiError(error instanceof WithdrawalSettingsError ? new ApiError(error.status, error.message) : error);
+}
+
 export async function GET(request: Request) {
-  try { await authorizeAdmin(request); return sourceList(); }
-  catch (error) { return apiError(error); }
+  try {
+    await authorizeAdmin(request);
+    const ids = new URL(request.url).searchParams.getAll("recordsFor");
+    if (!ids.length) return sourceList();
+    if (ids.length !== 1 || !ids[0].trim() || ids[0].length > 128 || ids[0] !== ids[0].trim()) {
+      throw new ApiError(400, "请选择一个有效的品牌。");
+    }
+    return Response.json(getAdminWithdrawalRecords(ids[0]), { headers: { "Cache-Control": "no-store" } });
+  } catch (error) { return sourceError(error); }
 }
 
 export async function PUT(request: Request) {
@@ -28,7 +39,5 @@ export async function PUT(request: Request) {
     const { brandId, url, expectedUrl } = input.data;
     saveAdminWithdrawalSource(brandId, url, expectedUrl);
     return sourceList();
-  } catch (error) {
-    return apiError(error instanceof WithdrawalSettingsError ? new ApiError(error.status, error.message) : error);
-  }
+  } catch (error) { return sourceError(error); }
 }

@@ -15,7 +15,7 @@ const fixture = mkdtempSync(path.join(tmpdir(), 'directory-social-settings-'));
 writeFileSync(path.join(fixture, 'package.json'), '{"type":"commonjs"}');
 symlinkSync(path.join(project, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
 for (const source of [
-  'app/lib/sqlite.ts', 'app/lib/directory.ts', 'app/lib/public-brand-pages.ts', 'app/lib/brand-links.ts', 'app/lib/server-directory.ts',
+  'app/lib/sqlite.ts', 'app/lib/directory.ts', 'app/lib/public-brand-pages.ts', 'app/lib/brand-links.ts', 'app/lib/withdrawal-fetch.ts', 'app/lib/server-directory.ts',
   'app/lib/image-url.ts', 'app/lib/auth-core.ts', 'app/lib/session-store.ts', 'app/lib/origin-guard.ts', 'app/lib/admin-credentials.ts',
   'app/chatgpt-auth.ts', 'app/api/admin/_security.ts', 'app/api/admin/_validation.ts',
 ]) {
@@ -111,7 +111,7 @@ test('v4 migration replaces only exact legacy hero fields and retains site asset
         name: 'Existing site', eyebrow: 'Existing eyebrow', announcement: 'Existing notice', contactUrl: 'https://contact.example', coverImageUrl: '/cover.gif', avatarImageUrl: '/avatar.webp',
       });
       assert.deepEqual(data.brands, [{
-        id: 'existing', name: 'Existing brand', slug: 'existing', category: 'New',
+        id: 'existing', name: 'Existing brand', slug: 'existing', category: 'New', withdrawalUrl: null,
         tagline: 'Original tagline', description: 'Original description', color: '#aabbcc', icon: 'sparkles',
         imageUrl: '/api/images/original.gif', featured: true, published: true, sortOrder: 73,
         link: 'https://brand.example', promotionDays: 7, promotionStartsAt: null, promotionExpiresAt: 1800000000000, publishAt: null,

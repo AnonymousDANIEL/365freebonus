@@ -2,35 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isSafeImageUrl } from "./image-url";
 import { getSqlite } from "./sqlite";
-import { publicWithdrawalUrl } from "./withdrawal-fetch";
+import { normalizeWithdrawalSourceUrl } from "./withdrawal-fetch";
 import type { AdminWithdrawalSource, PublicWithdrawalFeed, WithdrawalRecord } from "./withdrawal-types";
 
 const MINUTE = 60_000;
 const REGION_RETRY_MS = MINUTE;
 const RETENTION = 24 * 60 * MINUTE;
 const MAX_SOURCE_ROWS = 100;
+const ADMIN_PREVIEW_LIMIT = 10;
 const initialized = new WeakSet<DatabaseSync>();
 const visible = "b.published=1 AND (b.publish_at IS NULL OR b.publish_at<=?)";
-const sourceUrl = "COALESCE(b.withdrawal_url,b.link)";
-const currentSource = `b.id=s.brand_id AND ${sourceUrl}=s.source_url`;
-export type WithdrawalClaim = { brandId: string; url: string; fetchUrl: string; lease: string };
+const currentSource = "b.id=s.brand_id AND b.withdrawal_url=s.source_url";
+export type WithdrawalClaim = { brandId: string; url: string; lease: string };
 export type WithdrawalOutcome = WithdrawalRecord[] | "unsupported" | "region-restricted" | "failed";
-
-// The directory can link straight to a referral. Inspect the homepage only for this
-// recognized one-segment format. An explicit source and tenant-specific paths stay exact.
-function referralHomepage(link: string): string | null {
-  if (!/^https?:\/\/[^/?#@\\\s]+\/rf\d+\/?(?:[?#][^\s]*)?$/i.test(link)) return null;
-  try {
-    const url = new URL(link);
-    if (url.port || url.username || url.password) return null;
-    url.protocol = "https:";
-    return publicWithdrawalUrl(url.origin).href;
-  } catch { return null; }
-}
-
-function effectiveUrl(configured: string, customUrl: string | null) {
-  return customUrl ?? referralHomepage(configured) ?? configured;
-}
 
 export class WithdrawalSettingsError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -69,18 +53,17 @@ function ensureSchema(db: DatabaseSync, now: number) {
     if (!db.prepare("PRAGMA table_info(brands)").all().some(column => column.name === "withdrawal_url")) {
       db.exec("ALTER TABLE brands ADD COLUMN withdrawal_url TEXT");
     }
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='withdrawal_reset_brand_source_v2'").get()) {
-      // Old results from RF links were checked on the referral page. Clear only those
-      // snapshots/leases so the worker checks their homepage immediately on rollout.
-      const old = db.prepare(`SELECT s.brand_id, b.link FROM withdrawal_sources s JOIN brands b ON ${currentSource}
-        WHERE b.withdrawal_url IS NULL`).all() as { brand_id: string; link: string }[];
-      const clear = db.prepare("DELETE FROM withdrawal_sources WHERE brand_id=?");
-      for (const source of old) if (referralHomepage(source.link)) clear.run(source.brand_id);
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='withdrawal_reset_explicit_source_v3'").get()) {
+      // Retire snapshots and active claims linked only to the directory's visit URL.
+      // Previously saved explicit sources, their records and their schedules remain intact.
       db.exec(`DROP TRIGGER IF EXISTS withdrawal_reset_brand_source;
-        CREATE TRIGGER withdrawal_reset_brand_source_v2 AFTER UPDATE OF link,withdrawal_url,published,publish_at ON brands
-        WHEN COALESCE(OLD.withdrawal_url,OLD.link) IS NOT COALESCE(NEW.withdrawal_url,NEW.link)
-          OR (OLD.withdrawal_url IS NULL) <> (NEW.withdrawal_url IS NULL)
-          OR OLD.published<>NEW.published OR OLD.publish_at IS NOT NEW.publish_at
+        DROP TRIGGER IF EXISTS withdrawal_reset_brand_source_v2;
+        DELETE FROM withdrawal_sources WHERE NOT EXISTS (
+          SELECT 1 FROM brands b WHERE b.id=withdrawal_sources.brand_id
+          AND b.withdrawal_url=withdrawal_sources.source_url
+        );
+        CREATE TRIGGER withdrawal_reset_explicit_source_v3 AFTER UPDATE OF withdrawal_url,published,publish_at ON brands
+        WHEN OLD.withdrawal_url IS NOT NEW.withdrawal_url OR OLD.published<>NEW.published OR OLD.publish_at IS NOT NEW.publish_at
         BEGIN DELETE FROM withdrawal_sources WHERE brand_id=OLD.id; END;`);
     }
     // Shorten already queued regional retries without replacing claims or changing the last check.
@@ -102,34 +85,57 @@ function transaction<T>(db: DatabaseSync, work: () => T) {
   }
 }
 
-export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): AdminWithdrawalSource[] {
+/** Numeric operations diagnostic. Never include private source URLs in the worker log. */
+export function getWithdrawalSourceCoverage(now = Date.now(), db = getSqlite()): { configured: number; published: number } {
   ensureSchema(db, now);
-  const rows = db.prepare(`WITH sources AS (
-      SELECT b.id AS brandId,b.name AS brandName,b.link AS brandUrl,b.withdrawal_url AS customUrl,b.sort_order,
-        s.verified_at,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,NULLIF(s.last_checked_at,0) AS checkedAt,
-        (SELECT COUNT(*) FROM withdrawal_records r WHERE r.brand_id=s.brand_id
-          AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?) AS recordCount
-      FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource} WHERE ${visible}
-    ) SELECT brandId,brandName,brandUrl,customUrl,checkedAt,recordCount,
-      CASE WHEN lease_until>? THEN 'checking' WHEN region_restricted_at>0 THEN 'restricted'
-           WHEN failures>0 THEN 'failed' WHEN verified_at>0 THEN CASE WHEN recordCount>0 THEN 'ok' ELSE 'empty' END
-           WHEN next_check_at>0 THEN 'unsupported' ELSE 'pending' END AS status
-      FROM sources ORDER BY sort_order,brandName,brandId`).all(now - RETENTION, now - RETENTION, now, now);
-  return (rows as Omit<AdminWithdrawalSource, "effectiveUrl">[]).map(source => ({
-    ...source, effectiveUrl: effectiveUrl(source.brandUrl, source.customUrl),
-  }));
+  return db.prepare(`SELECT COUNT(*) FILTER (WHERE lower(b.withdrawal_url) LIKE 'https://%') AS configured,
+    COUNT(*) AS published FROM brands b WHERE ${visible}`).get(now) as { configured: number; published: number };
 }
 
-/** Set a private source override without changing the directory's public visit link. */
+// Both admin views select the same whitelisted fields and apply the same visibility/order rules.
+const adminRecordList = `(SELECT json_group_array(json_object('amount',amount,'currency',currency,'occurredAt',occurred_at))
+           FROM (SELECT r.amount,r.currency,r.occurred_at FROM withdrawal_records r
+             WHERE r.brand_id=s.brand_id AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
+             ORDER BY r.occurred_at DESC,r.position,r.id LIMIT ?))`;
+
+export function getAdminWithdrawalRecords(brandId: string, now = Date.now(), db = getSqlite()) {
+  ensureSchema(db, now);
+  const cutoff = now - RETENTION;
+  const row = db.prepare(`SELECT b.id AS brandId, NULLIF(s.verified_at,0) AS verifiedAt, ${adminRecordList} AS items
+    FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource}
+    WHERE b.id=? AND ${visible}`).get(cutoff, cutoff, MAX_SOURCE_ROWS, brandId, now) as
+      { brandId: string; verifiedAt: number | null; items: string } | undefined;
+  if (!row) throw new WithdrawalSettingsError(404, "品牌不存在或尚未发布。");
+  return { brandId: row.brandId, verifiedAt: row.verifiedAt, records: JSON.parse(row.items) as AdminWithdrawalSource["recentRecords"] };
+}
+
+export function listAdminWithdrawalSources(now = Date.now(), db = getSqlite()): AdminWithdrawalSource[] {
+  ensureSchema(db, now);
+  // Read the status, count and redacted preview from the same SQLite snapshot.
+  const cutoff = now - RETENTION;
+  const rows = db.prepare(`WITH sources AS (
+      SELECT b.id AS brandId,b.name AS brandName,b.link AS brandUrl,b.withdrawal_url AS customUrl,b.sort_order,
+        NULLIF(s.verified_at,0) AS verifiedAt,s.region_restricted_at,s.failures,s.lease_until,s.next_check_at,
+        NULLIF(s.last_checked_at,0) AS checkedAt,
+        (SELECT COUNT(*) FROM withdrawal_records r WHERE r.brand_id=s.brand_id AND s.verified_at>=?
+          AND COALESCE(r.occurred_at,r.first_seen_at)>=?) AS recordCount,
+        ${adminRecordList} AS preview
+      FROM brands b LEFT JOIN withdrawal_sources s ON ${currentSource} WHERE ${visible}
+    ) SELECT brandId,brandName,brandUrl,customUrl,customUrl AS effectiveUrl,checkedAt,verifiedAt,recordCount,preview,
+      CASE WHEN lease_until>? THEN NULL ELSE NULLIF(next_check_at,0) END AS nextCheckAt,
+      CASE WHEN customUrl IS NULL THEN 'unconfigured' WHEN lease_until>? THEN 'checking'
+           WHEN region_restricted_at>0 THEN 'restricted' WHEN failures>0 THEN 'failed'
+           WHEN verifiedAt IS NOT NULL THEN CASE WHEN recordCount>0 THEN 'ok' ELSE 'empty' END
+           WHEN next_check_at>0 THEN 'unsupported' ELSE 'pending' END AS status
+      FROM sources ORDER BY sort_order,brandName,brandId`).all(cutoff, cutoff, cutoff, cutoff, ADMIN_PREVIEW_LIMIT, now, now, now) as unknown as (Omit<AdminWithdrawalSource, "recentRecords"> & { preview: string })[];
+  return rows.map(({ preview, ...source }) => ({ ...source, recentRecords: JSON.parse(preview) }));
+}
+
+/** Set the independent private withdrawal source without changing the directory's public visit link. */
 export function saveAdminWithdrawalSource(brandId: string, url: string | null, expectedUrl: string | null, now = Date.now(), db = getSqlite()) {
-  let normalized: string | null = null;
-  if (url !== null) {
-    try {
-      if (url.length > 2048 || !/^https:\/\//i.test(url) || /[\u0000-\u0020\u007f\\]/.test(url)) throw new Error();
-      normalized = publicWithdrawalUrl(url).href;
-      if (normalized.length > 2048) throw new Error();
-    } catch { throw new WithdrawalSettingsError(400, "请输入有效的公开 HTTPS 网页链接（限 2048 个字符）。"); }
-  }
+  let normalized: string | null;
+  try { normalized = normalizeWithdrawalSourceUrl(url); }
+  catch { throw new WithdrawalSettingsError(400, "请输入有效的公开 HTTPS 网页链接（限 2048 个字符）。"); }
   ensureSchema(db, now);
   transaction(db, () => {
     const brand = db.prepare(`SELECT b.withdrawal_url AS customUrl FROM brands b WHERE b.id=? AND ${visible}`)
@@ -145,18 +151,18 @@ export function saveAdminWithdrawalSource(brandId: string, url: string | null, e
 export function claimWithdrawalSources(limit: number, now = Date.now(), db = getSqlite()): WithdrawalClaim[] {
   ensureSchema(db, now);
   return transaction(db, () => {
-    const rows = db.prepare(`SELECT b.id,${sourceUrl} AS link,b.withdrawal_url AS customUrl FROM brands b
+    const rows = db.prepare(`SELECT b.id,b.withdrawal_url AS url FROM brands b
       LEFT JOIN withdrawal_sources s ON ${currentSource}
-      WHERE ${visible} AND (lower(${sourceUrl}) LIKE 'https://%' OR lower(${sourceUrl}) LIKE 'http://%')
+      WHERE ${visible} AND b.withdrawal_url IS NOT NULL AND lower(b.withdrawal_url) LIKE 'https://%'
         AND COALESCE(s.next_check_at,0)<=? AND COALESCE(s.lease_until,0)<=?
       ORDER BY COALESCE(s.next_check_at,0),b.sort_order,b.id LIMIT ?`)
-      .all(now, now, now, limit) as { id: string; link: string; customUrl: string | null }[];
+      .all(now, now, now, limit) as { id: string; url: string }[];
     const reserve = db.prepare(`INSERT INTO withdrawal_sources(brand_id,source_url,lease,lease_until)
       VALUES(?,?,?,?) ON CONFLICT(brand_id) DO UPDATE SET lease=excluded.lease,lease_until=excluded.lease_until`);
     return rows.map(row => {
       const lease = randomUUID();
-      reserve.run(row.id, row.link, lease, now + 2 * MINUTE);
-      return { brandId: row.id, url: row.link, fetchUrl: effectiveUrl(row.link, row.customUrl), lease };
+      reserve.run(row.id, row.url, lease, now + 2 * MINUTE);
+      return { brandId: row.id, url: row.url, lease };
     });
   });
 }

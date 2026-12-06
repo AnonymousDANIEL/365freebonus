@@ -25,12 +25,12 @@ const now = 1_800_000_000_000, minute = 60_000;
 function database(filename = ":memory:") {
   const db = new DatabaseSync(filename);
   db.exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS brands (id TEXT PRIMARY KEY,name TEXT,slug TEXT,link TEXT,
-    image_url TEXT,published INTEGER DEFAULT 1,publish_at INTEGER,sort_order INTEGER DEFAULT 0);`);
+    image_url TEXT,withdrawal_url TEXT,published INTEGER DEFAULT 1,publish_at INTEGER,sort_order INTEGER DEFAULT 0);`);
   return db;
 }
-function add(db, id, sortOrder = 0) {
-  db.prepare("INSERT INTO brands (id,name,slug,link,image_url,sort_order) VALUES(?,?,?,?,?,?)")
-    .run(id, id, id.toLowerCase(), `https://${id.toLowerCase()}.example/site`, "/api/images/" + "a".repeat(32) + ".gif", sortOrder);
+function add(db, id, sortOrder = 0, withdrawalUrl = `https://${id.toLowerCase()}.example/withdrawals`) {
+  db.prepare("INSERT INTO brands (id,name,slug,link,image_url,sort_order,withdrawal_url) VALUES(?,?,?,?,?,?,?)")
+    .run(id, id, id.toLowerCase(), `https://${id.toLowerCase()}.example/site`, "/api/images/" + "a".repeat(32) + ".gif", sortOrder, withdrawalUrl);
 }
 function row(key, amount = "125.00", occurredAt = null) { return { key, amount, currency: "MYR", occurredAt }; }
 const feed = (db, time = now) => store.getPublicWithdrawalFeed(time, db);
@@ -40,7 +40,7 @@ const finish = (db, source, outcome, time = now) => store.finishWithdrawalCheck(
 test("only due, publicly visible brands are sampled; snapshots expose current logo and sanitized rows in source order", t => {
   const db = database(); t.after(() => db.close());
   for (const id of ["A", "B", "Draft", "Future", "Empty"]) add(db, id);
-  db.exec("UPDATE brands SET published=0 WHERE id='Draft'; UPDATE brands SET link='' WHERE id='Empty'");
+  db.exec("UPDATE brands SET published=0 WHERE id='Draft'; UPDATE brands SET withdrawal_url=NULL WHERE id='Empty'");
   db.prepare("UPDATE brands SET publish_at=? WHERE id='Future'").run(now + 100 * minute);
   const [a, b] = claim(db, now, 5);
   assert.deepEqual([a.brandId, b.brandId], ["A", "B"]); assert.deepEqual(claim(db), []);
@@ -109,7 +109,7 @@ test("schema upgrade promptly retries unverified sources once, preserving active
       next_check_at INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
       failures INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0
     )`);
-    const insert = db.prepare("INSERT INTO withdrawal_sources(brand_id,source_url,next_check_at,verified_at,lease,lease_until) SELECT id,link,?,?,?,? FROM brands WHERE id=?");
+    const insert = db.prepare("INSERT INTO withdrawal_sources(brand_id,source_url,next_check_at,verified_at,lease,lease_until) SELECT id,withdrawal_url,?,?,?,? FROM brands WHERE id=?");
     insert.run(later, 0, "", 0, "A"); insert.run(later, 0, "existing-lease", now + minute, "B"); insert.run(later, now, "", 0, "C");
     const pending = claim(db, now, 3); assert.deepEqual(pending.map(r => r.brandId), ["A"]);
     finish(db, pending[0], "region-restricted", now);
@@ -125,43 +125,70 @@ test("schema upgrade promptly retries unverified sources once, preserving active
   } finally { reopened.close(); }
 });
 
-test("every published HTTP brand link is passed unchanged to the HTTPS-only reader; other schemes are skipped", t => {
-  const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
-  db.exec("UPDATE brands SET link='http://legacy.example/promo' WHERE id='A'; UPDATE brands SET link='ftp://unavailable.example/' WHERE id='B'");
-  assert.deepEqual(claim(db, now, 2).map(r => [r.brandId, r.url]), [["A", "http://legacy.example/promo"]]);
+test("a public brand link never schedules any read without an independent withdrawal URL", t => {
+  const db = database(); t.after(() => db.close());
+  for (const [i, link] of ["https://brand.example/", "https://brand.example/RF1234", "https://brand.example/withdrawals", "http://brand.example/promo"].entries()) {
+    const id = "B" + i; add(db, id, 0, null);
+    db.prepare("UPDATE brands SET link=? WHERE id=?").run(link, id);
+  }
+  assert.deepEqual(claim(db, now, 10), []);
+  for (const source of store.listAdminWithdrawalSources(now, db)) {
+    assert.equal(source.customUrl, null); assert.equal(source.effectiveUrl, null);
+    assert.equal(source.status, "unconfigured"); assert.equal(source.nextCheckAt, null);
+    assert.equal(source.checkedAt, null); assert.equal(source.verifiedAt, null);
+    assert.deepEqual(source.recentRecords, []);
+  }
 });
 
-test("a brand-specific source supersedes its directory link and never exposes an old source or pending result", t => {
+test("withdrawal source coverage contains counts only and includes only currently published brands", t => {
+  const db = database(); t.after(() => db.close());
+  for (const id of ["Configured", "ExplicitSame", "Blank", "Draft", "Future"]) add(db, id);
+  db.exec("UPDATE brands SET withdrawal_url=link WHERE id='ExplicitSame'; UPDATE brands SET withdrawal_url=NULL WHERE id='Blank'; UPDATE brands SET published=0 WHERE id='Draft'");
+  db.prepare("UPDATE brands SET publish_at=? WHERE id='Future'").run(now + minute);
+  assert.deepEqual({ ...store.getWithdrawalSourceCoverage(now, db) }, { configured: 2, published: 3 });
+  assert.deepEqual({ ...store.getWithdrawalSourceCoverage(now + minute, db) }, { configured: 3, published: 4 });
+});
+
+test("source and brand changes are independent: reconfiguration rejects old work, clearing stops checks", t => {
   const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
-  const original = "https://a.example/site", custom = "https://publisher.example/a/withdrawals";
+  const brand = "https://a.example/site", original = "https://a.example/withdrawals", custom = "https://publisher.example/a/withdrawals";
   const sources = time => store.listAdminWithdrawalSources(time, db);
-  assert.deepEqual({ ...sources(now)[0] }, { brandId: "A", brandName: "A", brandUrl: original, customUrl: null, effectiveUrl: original,
-    checkedAt: null, recordCount: 0, status: "pending" });
+  assert.deepEqual({ ...sources(now)[0] }, { brandId: "A", brandName: "A", brandUrl: brand, customUrl: original, effectiveUrl: original,
+    checkedAt: null, verifiedAt: null, nextCheckAt: null, recentRecords: [], recordCount: 0, status: "pending" });
   const [a, b] = claim(db, now, 2); finish(db, a, [row("old")]); finish(db, b, "unsupported");
   const inFlight = claim(db, now + minute)[0];
-  store.saveAdminWithdrawalSource("A", custom + "#list", null, now + minute, db);
+  store.saveAdminWithdrawalSource("A", custom + "#list", original, now + minute, db);
   assert.deepEqual(feed(db, now + minute).items, []);
   assert.equal(finish(db, inFlight, [row("obsolete")], now + minute), false);
-  assert.equal(sources(now + minute)[0].brandUrl, original);
+  assert.equal(sources(now + minute)[0].brandUrl, brand);
   assert.equal(sources(now + minute)[0].customUrl, custom);
   const queued = claim(db, now + minute)[0]; assert.equal(queued.url, custom);
   assert.equal(sources(now + minute)[0].status, "checking");
-  finish(db, queued, [row("verified", "60.00")], now + minute);
-  assert.deepEqual([sources(now + minute)[0].status, sources(now + minute)[0].checkedAt, sources(now + minute)[0].recordCount],
-    ["ok", now + minute, 1]);
-  assert.equal(feed(db, now + minute).items[0].brandSlug, "a"); assert.doesNotMatch(JSON.stringify(feed(db, now + minute)), /publisher\.example/);
   db.exec("UPDATE brands SET link='https://changed.example/' WHERE id='A'");
+  assert.equal(finish(db, queued, [row("verified", "60.00")], now + minute), true);
+  const inspected = sources(now + minute)[0];
+  assert.deepEqual([inspected.status, inspected.checkedAt, inspected.verifiedAt, inspected.nextCheckAt, inspected.recordCount],
+    ["ok", now + minute, now + minute, now + 2 * minute, 1]);
+  assert.deepEqual(inspected.recentRecords, [{ amount: "60.00", currency: "MYR", occurredAt: null }]);
+  assert.equal(feed(db, now + minute).items[0].brandSlug, "a"); assert.doesNotMatch(JSON.stringify(feed(db, now + minute)), /publisher\.example/);
+  db.exec("UPDATE brands SET link='https://changed-again.example/' WHERE id='A'");
   assert.equal(feed(db, now + minute).items[0].amount, "60.00");
-  assert.throws(() => store.saveAdminWithdrawalSource("A", null, null, now + minute, db), { status: 409 });
-  store.saveAdminWithdrawalSource("A", custom, null, now + minute, db); // idempotent retry
-  store.saveAdminWithdrawalSource("A", null, custom, now + minute, db);
-  assert.deepEqual(feed(db, now + minute).items, []);
-  assert.equal(claim(db, now + minute)[0].url, "https://changed.example/");
-  assert.equal(sources(now + minute)[1].status, "unsupported");
+  assert.deepEqual(claim(db, now + 2 * minute - 1), []);
+  assert.throws(() => store.saveAdminWithdrawalSource("A", null, original, now + minute, db), { status: 409 });
+  store.saveAdminWithdrawalSource("A", custom, original, now + minute, db); // idempotent retry
+  const stale = claim(db, now + 2 * minute)[0];
+  store.saveAdminWithdrawalSource("A", null, custom, now + 2 * minute, db);
+  assert.equal(finish(db, stale, [row("stale")], now + 2 * minute), false);
+  assert.deepEqual(feed(db, now + 2 * minute).items, []);
+  assert.deepEqual(claim(db, now + 3 * minute), []);
+  assert.equal(sources(now + 3 * minute)[0].brandUrl, "https://changed-again.example/");
+  assert.equal(sources(now + 3 * minute)[0].status, "unconfigured");
+  assert.equal(sources(now + 3 * minute)[1].status, "unsupported");
 });
 
 test("custom source validation, visibility and brand deletion preserve source ownership", t => {
   const db = database(); t.after(() => db.close()); add(db, "A");
+  db.exec("UPDATE brands SET withdrawal_url=NULL WHERE id='A'");
   const save = url => store.saveAdminWithdrawalSource("A", url, null, now, db);
   for (const bad of ["http://test.example/", "https://127.0.0.1/x", "https://user:pass@test.example/",
     "https://server.internal/", "https://[::1]/", "file:///tmp/", "https://x.example:444/", "https://x.example/line\nfeed",
@@ -174,9 +201,9 @@ test("custom source validation, visibility and brand deletion preserve source ow
   db.exec("UPDATE brands SET published=1 WHERE id='A'");
   assert.equal(finish(db, lease, [row("old")]), false);
   const pending = claim(db)[0]; assert.equal(pending.url, custom);
-  db.exec("DELETE FROM brands"); add(db, "A");
+  db.exec("DELETE FROM brands"); add(db, "A", 0, null);
   assert.equal(finish(db, pending, [row("old")]), false);
-  assert.equal(claim(db)[0].url, "https://a.example/site");
+  assert.deepEqual(claim(db), []);
 });
 
 test("a directory of 33 active brands can display each provider's five rows in fair source order", t => {
@@ -193,15 +220,15 @@ test("a directory of 33 active brands can display each provider's five rows in f
   }
 });
 
-test("late responses cannot overwrite a newer lease, changed link, unpublished or recreated brand", t => {
+test("late responses cannot overwrite a newer lease, changed withdrawal source, unpublished or recreated brand", t => {
   const db = database(); t.after(() => db.close()); add(db, "A");
   const original = claim(db)[0], reclaimed = claim(db, now + 3 * minute)[0];
   assert.notEqual(original.lease, reclaimed.lease); assert.equal(finish(db, original, [row("late")], now + 3 * minute), false);
   finish(db, reclaimed, [row("new")], now + 3 * minute);
   const toOldUrl = claim(db, now + 4 * minute)[0];
-  db.exec("UPDATE brands SET link='https://replacement.example' WHERE id='A'");
+  db.exec("UPDATE brands SET withdrawal_url='https://replacement.example/' WHERE id='A'");
   assert.deepEqual(feed(db).items, []); assert.equal(finish(db, toOldUrl, [row("late")], now + 4 * minute), false);
-  db.prepare("UPDATE brands SET link=? WHERE id='A'").run(original.url);
+  db.prepare("UPDATE brands SET withdrawal_url=? WHERE id='A'").run(original.url);
   const pending = claim(db, now + 4 * minute)[0];
   db.exec("UPDATE brands SET published=0; UPDATE brands SET published=1");
   assert.equal(finish(db, pending, [row("unpublished")], now + 4 * minute), false);
@@ -257,6 +284,9 @@ test("one worker continues serving other brands when a source is slow or fails a
   for (const name of ["A", "B", "C", "D"]) add(db, name);
   db.exec("UPDATE brands SET link='https://a.example/RF363626975' WHERE id='A'");
   const originalClaim = store.claimWithdrawalSources, originalFinish = store.finishWithdrawalCheck;
+  const originalCoverage = store.getWithdrawalSourceCoverage;
+  const coverage = t.mock.method(store, "getWithdrawalSourceCoverage", () => originalCoverage(now, db));
+  const info = t.mock.method(console, "info", () => {});
   t.mock.method(store, "claimWithdrawalSources", n => originalClaim(n, now, db));
   t.mock.method(store, "finishWithdrawalCheck", (claim, result) => originalFinish(claim, result, now, db));
   let interval;
@@ -268,13 +298,15 @@ test("one worker continues serving other brands when a source is slow or fails a
   const reads = t.mock.method(source, "readBrandWithdrawals", url => new Promise((resolve, reject) => {
     pending.set(url, { resolve, reject });
   }));
-  function sourceUrl(id) { return `https://${id}.example/site`; }
+  function sourceUrl(id) { return `https://${id}.example/withdrawals`; }
   async function settle() {
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
   }
   worker.startWithdrawalWorker(); worker.startWithdrawalWorker(); interval();
   assert.equal(timers.mock.callCount(), 1);
+  assert.equal(coverage.mock.callCount(), 1);
+  assert.deepEqual(info.mock.calls.map(c => c.arguments), [["Withdrawal sources configured", 4, "of", 4, "published brands"]]);
   assert.equal(reads.mock.callCount(), 2);
   pending.get(sourceUrl("b")).reject(new Error("timeout"));
   await settle();
@@ -284,69 +316,126 @@ test("one worker continues serving other brands when a source is slow or fails a
   assert.equal(reads.mock.callCount(), 4);
   assert.deepEqual(feed(db).items.map(r => r.brandName), ["C"]);
   assert.equal(pending.has("https://a.example/RF363626975"), false);
-  pending.get("https://a.example/").reject(new source.WithdrawalRegionRestrictedError());
+  assert.equal(pending.has("https://a.example/"), false);
+  pending.get(sourceUrl("a")).reject(new source.WithdrawalRegionRestrictedError());
   pending.get(sourceUrl("d")).resolve([]);
   await settle();
   assert.equal(feed(db).restrictedSources, 1);
   interval(); assert.equal(reads.mock.callCount(), 4);
 });
 
-test("RF referral is homepage-only for automatic checks; explicit identical sources revoke old claims", t => {
-  const db = database(); t.after(() => db.close()); add(db, "A");
-  const referral = "https://brand.example/rF363626975/?tracking=abc", root = "https://brand.example/";
+test("explicit sources may use the same URL as the brand, and removal never restarts using the brand URL", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A", 0, null);
+  const referral = "https://brand.example/rF363626975/?tracking=abc";
   db.prepare("UPDATE brands SET link=? WHERE id='A'").run(referral);
-  const admin = () => store.listAdminWithdrawalSources(now, db)[0];
-  assert.deepEqual([admin().brandUrl, admin().effectiveUrl, admin().customUrl], [referral, root, null]);
-  const [first] = claim(db);
-  assert.deepEqual([first.url, first.fetchUrl], [referral, root]);
+  assert.deepEqual(claim(db), []);
   store.saveAdminWithdrawalSource("A", referral, null, now, db);
-  assert.equal(finish(db, first, [row("from home")]), false);
-  assert.equal(admin().effectiveUrl, referral);
-  const [second] = claim(db);
-  assert.deepEqual([second.url, second.fetchUrl], [referral, referral]);
-  finish(db, second, [row("from explicit page")]);
-  const [late] = claim(db, now + minute);
-  store.saveAdminWithdrawalSource("A", null, referral, now + minute, db);
-  assert.equal(finish(db, late, [row("late")], now + minute), false);
-  assert.equal(feed(db, now + minute).items.length, 0);
-  assert.equal(claim(db, now + minute)[0].fetchUrl, root);
-  assert.equal(admin().brandUrl, referral);
+  const [first] = claim(db);
+  assert.equal(first.url, referral);
+  finish(db, first, [row("ok", "91.00")]);
+  assert.equal(feed(db).items.length, 1);
+  store.saveAdminWithdrawalSource("A", null, referral, now, db);
+  assert.equal(feed(db).items.length, 0); assert.deepEqual(claim(db, now + 31 * minute), []);
+  const [admin] = store.listAdminWithdrawalSources(now, db);
+  assert.equal(admin.brandUrl, referral); assert.equal(admin.effectiveUrl, null);
 });
 
-test("tenant pages, non-RF paths and query-only referrals stay on the configured document", t => {
-  const db = database(); t.after(() => db.close()); add(db, "A");
-  for (const extra of ["/merchant/RF123", "/RF123/tenant", "/RF12X", "/?code=RF123", "/tenant/../RF123"]) {
-    const link = "https://tenant.example" + extra;
-    db.prepare("UPDATE brands SET link=? WHERE id='A'").run(link);
-    assert.equal(store.listAdminWithdrawalSources(now, db)[0].effectiveUrl, link);
-    assert.equal(claim(db)[0].fetchUrl, link);
-  }
-});
-
-test("rollout immediately rechecks old RF snapshots once and preserves unrelated and custom sources", () => {
-  const file = path.join(fixture, "referral-upgrade.sqlite"), old = database(file);
-  const referral = "https://brand.example/RF12345";
+test("rollout invalidates inherited snapshots and leases but preserves manually configured sources, including exact brand links", () => {
+  const file = path.join(fixture, "independent-source-upgrade.sqlite"), old = database(file);
+  const same = "https://brand.example/RF12345";
+  let oldClaim, keptClaim;
   try {
-    for (const id of ["A","B","C"]) add(old, id);
-    old.prepare("UPDATE brands SET link=? WHERE id IN ('A','C')").run(referral);
-    store.saveAdminWithdrawalSource("C", referral, null, now, old);
-    for (const src of claim(old, now, 3)) finish(old, src, src.brandId === "A" ? "region-restricted" : [row(src.brandId)], now);
-    // Simulate the deployed older schema and durable results on the raw referral.
-    old.exec("DROP TRIGGER withdrawal_reset_brand_source_v2");
-    assert.equal(feed(old).restrictedSources, 1);
+    for (const id of ["Inherited", "InheritedLease", "Custom", "ExplicitSame", "ExplicitLease"]) add(old, id);
+    old.prepare("UPDATE brands SET link=withdrawal_url WHERE id='InheritedLease'").run();
+    old.prepare("UPDATE brands SET link=?,withdrawal_url=? WHERE id IN ('Inherited','ExplicitSame')").run(same, same);
+    for (const src of claim(old, now, 8)) {
+      if (src.brandId === "InheritedLease") oldClaim = src;
+      else if (src.brandId === "ExplicitLease") keptClaim = src;
+      else finish(old, src, [row(src.brandId)], now);
+    }
+    old.exec(`DROP TRIGGER withdrawal_reset_explicit_source_v3;
+      UPDATE brands SET withdrawal_url=NULL WHERE id IN ('Inherited','InheritedLease');
+      CREATE TRIGGER withdrawal_reset_brand_source_v2 AFTER UPDATE OF link ON brands
+        BEGIN DELETE FROM withdrawal_sources WHERE brand_id=OLD.id; END;`);
+    assert.equal(old.prepare("SELECT COUNT(*) n FROM withdrawal_records WHERE brand_id='Inherited'").get().n, 1);
   } finally { old.close(); }
   const next = database(file);
   try {
-    const [a, ...rest] = claim(next);
-    assert.equal(a.fetchUrl, "https://brand.example/"); assert.deepEqual(rest, []);
-    assert.deepEqual(feed(next).items.map(x => x.brandName), ["B", "C"]);
-    assert.equal(store.listAdminWithdrawalSources(now, next).find(x => x.brandId === "C").effectiveUrl, referral);
-    finish(next, a, "region-restricted", now);
+    assert.deepEqual(feed(next).items.map(x => x.brandName).sort(), ["Custom","ExplicitSame"]);
+    assert.deepEqual(claim(next, now, 8), []);
+    assert.equal(next.prepare("SELECT COUNT(*) n FROM withdrawal_sources WHERE brand_id LIKE 'Inherited%'").get().n, 0);
+    assert.equal(next.prepare("SELECT COUNT(*) n FROM withdrawal_records WHERE brand_id='Inherited'").get().n, 0);
+    assert.equal(finish(next, oldClaim, [row("obsolete")]), false);
+    assert.equal(finish(next, keptClaim, [row("still valid")]), true);
+    next.exec("UPDATE brands SET link='https://brand.example/new' WHERE id='Custom'");
+    assert.equal(feed(next).items.length, 3);
+    const admin = store.listAdminWithdrawalSources(now, next);
+    assert.ok(admin.filter(r => r.brandId.startsWith("Inherited")).every(r => r.status === "unconfigured" && r.customUrl === null));
+    assert.equal(admin.find(r => r.brandId === "ExplicitSame").customUrl, same);
   } finally { next.close(); }
   const again = database(file);
   try {
-    assert.deepEqual(claim(again), []); assert.equal(feed(again).restrictedSources, 1);
+    assert.deepEqual(claim(again, now, 8), []); assert.equal(feed(again).items.length, 3);
   } finally { again.close(); }
+});
+
+test("a legacy installation with no withdrawal URL column starts entirely unconfigured", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A");
+  db.exec(`ALTER TABLE brands DROP COLUMN withdrawal_url;
+    CREATE TABLE withdrawal_sources (
+      brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE, source_url TEXT NOT NULL,
+      next_check_at INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO withdrawal_sources (brand_id,source_url) SELECT id,link FROM brands;`);
+  assert.deepEqual(claim(db), []);
+  const [source] = store.listAdminWithdrawalSources(now, db);
+  assert.equal(source.effectiveUrl, null); assert.equal(source.status, "unconfigured");
+  assert.equal(source.brandUrl, "https://a.example/site");
+  assert.equal(db.prepare("SELECT count(*) n FROM withdrawal_sources").get().n, 0);
+});
+
+test("each brand's admin preview lists only the first ten publishable amounts in source order", t => {
+  const db = database(); t.after(() => db.close()); add(db,"A"); add(db,"B");
+  const [a, b] = claim(db, now, 2);
+  finish(db, a, Array.from({length:14}, (_,i)=>row("private-account-"+i,String(i+1)+".00")));
+  finish(db, b, [row("private-other", "123.00")]);
+  const [first, second] = store.listAdminWithdrawalSources(now, db);
+  assert.equal(first.recordCount,14);
+  assert.deepEqual(first.recentRecords, Array.from({length:10}, (_,i)=>({amount:String(i+1)+".00",currency:"MYR",occurredAt:null})));
+  assert.deepEqual(second.recentRecords, [{amount:"123.00",currency:"MYR",occurredAt:null}]);
+  assert.doesNotMatch(JSON.stringify(first.recentRecords), /private|key|123\.00/);
+  const [expired] = store.listAdminWithdrawalSources(now + 24*60*minute+1, db);
+  assert.equal(expired.recordCount,0); assert.deepEqual(expired.recentRecords,[]);
+});
+
+test("full admin details return all retained withdrawals beyond the preview, scoped to one brand and redacted", t => {
+  const db = database(); t.after(() => db.close()); add(db, "A"); add(db, "B");
+  const [a, b] = claim(db, now, 2);
+  const expected = Array.from({ length: 100 }, (_, i) => ({ amount: String(i+1)+".00", currency: "MYR", occurredAt: i < 15 ? now - i*1000 : null }));
+  // Only the first 100 source rows are retained. The second brand must be invisible in A's details.
+  const input = [...expected.slice(0,15).reverse(), ...expected.slice(15)].map((r,i) => row("private-source-reference-" + i, r.amount, r.occurredAt));
+  assert.equal(finish(db, a, [...input, row("too-many", "723.45")]), true);
+  assert.equal(finish(db, b, [row("private-other", "522.14")]), true);
+  const details = store.getAdminWithdrawalRecords("A", now, db);
+  assert.deepEqual(details, { brandId:"A", verifiedAt:now, records:expected });
+  assert.doesNotMatch(JSON.stringify(details), /private-source|private-other|522\.14|723\.45/);
+  assert.deepEqual(store.listAdminWithdrawalSources(now, db)[0].recentRecords, expected.slice(0,10));
+  const expired = store.getAdminWithdrawalRecords("A", now+24*60*minute+1, db);
+  assert.deepEqual(expired.records, []);
+  store.saveAdminWithdrawalSource("A", "https://a.example/new-source", a.url, now+minute, db);
+  assert.deepEqual(store.getAdminWithdrawalRecords("A", now+minute, db), { brandId:"A", records:[], verifiedAt:null });
+  assert.deepEqual(store.getAdminWithdrawalRecords("B", now+minute, db).records, [{ amount:"522.14",currency:"MYR",occurredAt:null }]);
+});
+
+test("full admin details distinguish existing unconfigured brands from unavailable directory entries", t => {
+  const db = database(); t.after(() => db.close());
+  add(db,"Empty",0,null); add(db,"Draft"); add(db,"Future");
+  db.exec("UPDATE brands SET published=0 WHERE id='Draft'");
+  db.prepare("UPDATE brands SET publish_at=? WHERE id='Future'").run(now+minute);
+  assert.deepEqual(store.getAdminWithdrawalRecords("Empty",now,db), { brandId:"Empty",records:[],verifiedAt:null });
+  for (const id of ["missing","Draft","Future"]) {
+    assert.throws(() => store.getAdminWithdrawalRecords(id,now,db), e => e instanceof store.WithdrawalSettingsError && e.status === 404);
+  }
 });
 
 test("startup shortens old regional retries without renewing leases or changing unrelated checks", () => {

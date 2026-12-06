@@ -1,19 +1,32 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, LoaderCircle, RefreshCw } from "lucide-react";
+import { Activity, Check, ChevronRight, CircleAlert, Clock3, Database, Link2, LoaderCircle, RefreshCw, Search, Trash2, X } from "lucide-react";
 import type { AdminWithdrawalSource } from "../lib/withdrawal-types";
 import "./withdrawal-sources-admin.css";
 
 type AdminRequest = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
 type Result = { sources: AdminWithdrawalSource[] };
+type Records = AdminWithdrawalSource["recentRecords"];
+type FullResult = { brandId: string; verifiedAt: number | null; records: Records };
+type Expanded = { key: string; state: "loading" } | { key: string; state: "ready"; records: Records } | { key: string; state: "error"; feedback: Feedback };
 type Feedback = { message: string; error?: boolean; expired?: boolean };
 type Draft = { brandId: string; value: string; expectedUrl: string | null };
 const api = "/api/admin/withdrawal-sources";
 const labels = {
-  pending: "等待自动检查", checking: "检查中", ok: "已识别提款记录", empty: "来源暂无提款记录",
-  unsupported: "未识别到提款列表", restricted: "来源限制服务器所在地区访问", failed: "读取失败，将自动重试",
+  unconfigured: "未设置来源", pending: "等待检查", checking: "检查中", ok: "已读取", empty: "来源暂无记录",
+  unsupported: "未识别列表", restricted: "地区限制", failed: "读取失败",
 } satisfies Record<AdminWithdrawalSource["status"], string>;
+const hints = {
+  unconfigured: "先保存此品牌的提款来源网址，后台才会开始检查。",
+  pending: "来源已保存，正在等待后台第一次检查。", checking: "后台正在读取提款来源。",
+  ok: "已从该来源识别出提款记录。", empty: "已读取来源的提款列表，目前没有记录。",
+  unsupported: "此网址没有可识别的公开提款列表。请核对网址是否指向展示提款的页面或数据接口。",
+  restricted: "来源网站限制了服务器所在地区的访问。后台每 1 分钟自动重试。可向品牌方申请开放访问，或填写其提供的官方数据网址。",
+  failed: "这次未能完成读取，后台将自动重试。",
+} satisfies Record<AdminWithdrawalSource["status"], string>;
+const statusOf = (source: AdminWithdrawalSource) => source.customUrl ? source.status : "unconfigured";
+const isAttention = (status: AdminWithdrawalSource["status"]) => ["restricted", "unsupported", "failed"].includes(status);
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Kuala_Lumpur", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
@@ -29,15 +42,31 @@ function requestFailure(error: unknown): Feedback {
 export default function WithdrawalSourcesSettings({ request, signInPath }: { request: AdminRequest; signInPath: string }) {
   const [sources, setSources] = useState<AdminWithdrawalSource[] | null>(null);
   const [selectedId, setSelectedId] = useState("");
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [query, setQuery] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [readError, setReadError] = useState<Feedback | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [expanded, setExpanded] = useState<Expanded | null>(null);
+  const recordRequest = useRef(0);
   const generation = useRef(0);
   const savingRef = useRef(false);
   const source = sources?.find(row => row.brandId === selectedId) ?? sources?.[0];
-  const edit = draft?.brandId === source?.brandId ? draft : null;
+  const edit = source ? drafts[source.brandId] : undefined;
+  const term = query.trim().toLowerCase();
+  const visibleSources = (sources ?? []).filter(row => row.brandName.toLowerCase().includes(term) || row.customUrl?.toLowerCase().includes(term));
+  const configured = (sources ?? []).filter(row => row.customUrl).length;
+  const available = (sources ?? []).filter(row => row.customUrl && row.recordCount > 0).length;
+  const status = source ? statusOf(source) : null;
+  const recent = source?.customUrl ? source.recentRecords ?? [] : [];
+  const snapshot = source && recent.length && source.recordCount > recent.length
+    ? JSON.stringify([source.brandId, source.customUrl, source.verifiedAt, source.recordCount]) : "";
+  const full = snapshot && expanded?.key === snapshot ? expanded : null;
+  const displayed = full?.state === "ready" ? full.records : recent;
+  const collapse = () => { recordRequest.current++; setExpanded(null); };
+  const formatDate = (value: number | null | undefined) => value ? dateFormat.format(value) : "—";
+  const discardDraft = (id: string) => setDrafts(old => { const next = { ...old }; delete next[id]; return next; });
   const url = edit?.value ?? source?.customUrl ?? "";
   const conflict = Boolean(edit && edit.expectedUrl !== source?.customUrl);
   const notice = readError ?? feedback;
@@ -59,12 +88,32 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 30_000);
-    return () => { window.clearInterval(timer); generation.current++; };
+    return () => { window.clearInterval(timer); generation.current++; recordRequest.current++; };
   }, [refresh]);
+
+  async function loadRecords() {
+    if (!source || !snapshot || full?.state === "loading") return;
+    const id = ++recordRequest.current;
+    setExpanded({ key: snapshot, state: "loading" });
+    try {
+      const data = await request<FullResult>(api + "?recordsFor=" + encodeURIComponent(source.brandId));
+      if (id !== recordRequest.current) return;
+      if (data.brandId !== source.brandId || data.verifiedAt !== source.verifiedAt || data.records.length !== source.recordCount
+        || recent.some((row, i) => row.amount !== data.records[i]?.amount || row.currency !== data.records[i]?.currency || row.occurredAt !== data.records[i]?.occurredAt)) {
+        setExpanded({ key: snapshot, state: "error", feedback: { message: "提款记录已更新，请刷新状态后重新查看。" } });
+        void refresh();
+        return;
+      }
+      setExpanded({ key: snapshot, state: "ready", records: data.records });
+    } catch (error) {
+      if (id === recordRequest.current) setExpanded({ key: snapshot, state: "error", feedback: requestFailure(error) });
+    }
+  }
 
   async function save(nextUrl: string | null) {
     if (!source || savingRef.current || conflict) return;
     const current = ++generation.current;
+    collapse();
     savingRef.current = true;
     setSaving(true); setRefreshing(false); setReadError(null); setFeedback(null);
     try {
@@ -72,8 +121,8 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
         brandId: source.brandId, url: nextUrl, expectedUrl: edit?.expectedUrl ?? source.customUrl,
       });
       if (generation.current === current) {
-        setSources(data.sources); setDraft(null);
-        setFeedback({ message: nextUrl ? "已保存提款来源，后台将自动检查。" : "已移除自定义来源，后台将按品牌网址检查。" });
+        setSources(data.sources); discardDraft(source.brandId);
+        setFeedback({ message: nextUrl ? "已保存提款来源，后台将自动检查。" : "已移除提款来源，此品牌已停止检查。" });
       }
     } catch (error) {
       if (generation.current === current) {
@@ -89,53 +138,109 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
     }
   }
 
-  return <section className="cms-settings-form cms-withdrawal-sources" aria-labelledby="cms-withdrawal-sources-title">
+  return <section className="wd-workspace" aria-labelledby="wd-title">
+    <header className="wd-overview">
+      <div className="wd-heading-group">
+        <span className="wd-section-icon" aria-hidden="true"><Activity size={22} /></span>
+        <div><h2 id="wd-title">提款来源管理</h2><p>为每个品牌设置独立的提款来源，查看读取状态和记录。</p></div>
+      </div>
+      <button type="button" className="cms-secondary" disabled={refreshing || saving} onClick={() => void refresh()}>
+        <RefreshCw size={15} className={refreshing ? "cms-spin" : undefined} />刷新状态
+      </button>
+      <dl className="wd-overview-stats">
+        <div><dt>上架品牌</dt><dd>{sources?.length ?? "—"}</dd></div>
+        <div><dt>已设置来源</dt><dd>{sources ? configured : "—"}</dd></div>
+        <div><dt>有提款记录的品牌</dt><dd>{sources ? available : "—"}</dd></div>
+      </dl>
+    </header>
     {notice && <div className={`cms-alert ${notice.error ? "cms-error" : "cms-success"}`} role={notice.error ? "alert" : "status"}>
       <span>{notice.message}</span>{notice.expired && <a className="cms-reauth" href={signInPath} target="_top">重新登入 ↗</a>}
     </div>}
-    <div className="cms-settings-panel">
-      <div>
-        <h2 id="cms-withdrawal-sources-title">提款来源网址</h2>
-        <p>留空时会使用品牌网址。如果网址带有 /RF123 这类推广编号，系统会检查同一品牌的主页。你也可以填写其他公开提款页面的网址。</p>
-        <button type="button" className="cms-secondary" disabled={refreshing || saving} onClick={() => void refresh()}>
-          <RefreshCw size={15} className={refreshing ? "cms-spin" : undefined} />刷新状态
-        </button>
-      </div>
-      {source ? <form className="cms-settings-fields" onSubmit={event => {
-        event.preventDefault();
-        if (url.trim() && url.trim() !== source.customUrl) void save(url.trim());
-      }}>
-        <label>选择品牌
-          <select value={source.brandId} disabled={saving} onChange={event => {
-            setSelectedId(event.target.value); setDraft(null); setFeedback(null);
-          }}>
-            {sources?.map(item => <option key={item.brandId} value={item.brandId}>{item.brandName}</option>)}
-          </select>
-        </label>
-        <dl className="cms-withdrawal-summary">
-          <div><dt>实际检查网址{source.customUrl ? "（自定义）" : ""}</dt><dd>{source.effectiveUrl || "未设置"}</dd></div>
-          <div><dt>识别状态</dt><dd>{labels[source.status]}</dd></div>
-          <div><dt>提款记录</dt><dd>{source.status === "restricted" ? "未能读取" : source.recordCount + " 条"}</dd></div>
-          <div><dt>最近检查（MYT）</dt><dd>{source.checkedAt === null ? "尚未检查" : dateFormat.format(source.checkedAt)}</dd></div>
-        </dl>
-        {source.status === "restricted" && <p>品牌网站限制了服务器所在地区的访问。这次未能读取提款列表。后台每 1 分钟自动重试，无需刷新网页。请向品牌方索取允许本服务器读取的官方提款数据网址，或请品牌方开放访问。</p>}
-        <label>自定义提款来源网址
-          <input type="url" inputMode="url" maxLength={2048} autoComplete="off" spellCheck={false} disabled={saving}
-            value={url} placeholder="https://…" onChange={event => {
-              setDraft({ brandId: source.brandId, expectedUrl: edit ? edit.expectedUrl : source.customUrl, value: event.target.value });
-              setFeedback(null);
-            }} />
-        </label>
-        {conflict && <p role="status">已保存的网址有变动。请先载入最新网址，再继续编辑。</p>}
-        <div className="cms-withdrawal-actions">
-          {conflict
-            ? <button type="button" className="cms-secondary" onClick={() => { setDraft(null); setFeedback(null); }}>载入最新网址</button>
-            : <button type="submit" className="cms-primary" disabled={saving || !url.trim() || url.trim() === source.customUrl}>
-              {saving ? <LoaderCircle size={16} className="cms-spin" /> : <Check size={16} />}保存来源网址
-            </button>}
-          {source.customUrl && <button type="button" className="cms-secondary" disabled={saving || conflict} onClick={() => void save(null)}>移除自定义来源</button>}
+    <div className="wd-layout">
+      <aside className="wd-list-panel" aria-labelledby="wd-brands-heading">
+        <div className="wd-list-intro">
+          <div className="wd-list-title"><h3 id="wd-brands-heading">品牌列表</h3><span>{visibleSources.length}</span></div>
+          <div className="wd-search">
+            <Search size={16} aria-hidden="true" />
+            <input type="search" aria-label="搜索品牌或提款来源" placeholder="搜索品牌或来源网址" value={query} onChange={e => setQuery(e.target.value)} />
+            {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery("")}><X size={15} /></button>}
+          </div>
         </div>
-      </form> : <p role="status">{sources === null ? (readError ? "未能加载来源列表。" : "正在加载来源列表…") : "目前没有已上架的品牌。"}</p>}
+        <ul className="wd-brands">
+          {visibleSources.map(row => {
+            const rowStatus = statusOf(row);
+            return <li key={row.brandId}><button type="button" disabled={saving} aria-pressed={source?.brandId === row.brandId}
+              onClick={() => { if (source?.brandId !== row.brandId) collapse(); setSelectedId(row.brandId); setFeedback(null); }}>
+              <span className="wd-brand-main"><strong>{row.brandName}</strong><small className={`wd-line-status wd-state-${rowStatus}`}>
+                {labels[rowStatus]}{row.customUrl && (row.recordCount > 0 || rowStatus === "empty") ? ` · ${row.recordCount} 条` : ""}
+              </small></span><ChevronRight size={15} aria-hidden="true" />
+            </button></li>;
+          })}
+        </ul>
+        {!visibleSources.length && <p className="wd-list-empty">{sources === null ? readError ? "无法加载品牌列表。" : "正在加载品牌列表…" : term ? "没有匹配的品牌。" : "目前没有已上架的品牌。"}</p>}
+      </aside>
+      {source && status ? <div className="wd-detail">
+        <section className="wd-card" aria-labelledby="wd-source-heading">
+          <header className="wd-card-head">
+            <div className="wd-heading-group"><span className="wd-section-icon" aria-hidden="true"><Link2 size={18} /></span>
+              <div><span className="wd-kicker">当前品牌</span><h3 id="wd-source-heading">{source.brandName}</h3></div></div>
+            <span className={`wd-badge wd-line-status wd-state-${status}`}>{labels[status]}</span>
+          </header>
+          <form className="wd-source-form" onSubmit={event => {
+            event.preventDefault();
+            if (url.trim() && url.trim() !== source.customUrl) void save(url.trim());
+          }}>
+            <label htmlFor="wd-source-url">提款来源网址</label>
+            <input id="wd-source-url" type="url" inputMode="url" maxLength={2048} autoComplete="off" spellCheck={false} disabled={saving}
+              aria-describedby="wd-url-help" value={url} placeholder="https://…" onChange={event => {
+                const value = event.target.value;
+                setDrafts(old => ({ ...old, [source.brandId]: { brandId: source.brandId, expectedUrl: edit ? edit.expectedUrl : source.customUrl, value } }));
+                setFeedback(null);
+              }} />
+            <p id="wd-url-help">填写公开展示 Live Withdraw 的主页、专页或数据网址。未设置来源的品牌不会被检查。顾客使用的访问链接在「品牌管理」单独设置。</p>
+            {conflict && <p className="wd-warning" role="status">此品牌的来源网址已在别处更改，请先载入已保存的网址。</p>}
+            <div className="wd-form-actions">
+              {conflict ? <button type="button" className="cms-secondary" onClick={() => { discardDraft(source.brandId); setFeedback(null); }}>载入最新网址</button>
+                : <button type="submit" className="cms-primary" disabled={saving || !url.trim() || url.trim() === source.customUrl}>
+                  {saving ? <LoaderCircle size={15} className="cms-spin" /> : <Check size={15} />}保存提款来源</button>}
+              {source.customUrl && <button type="button" className="wd-remove" disabled={saving || conflict} onClick={() => void save(null)}>
+                <Trash2 size={14} />移除来源</button>}
+            </div>
+            {edit && url.trim() !== source.customUrl && source.customUrl && <p className="wd-current-url">当前已保存的来源 <bdi>{source.customUrl}</bdi></p>}
+          </form>
+        </section>
+        <section className="wd-card" aria-labelledby="wd-records-heading">
+          <header className="wd-card-head"><div className="wd-heading-group"><span className="wd-section-icon" aria-hidden="true"><Database size={18} /></span>
+            <div><h3 id="wd-records-heading">提款记录</h3><span className="wd-kicker">金额和时间来自已保存的提款来源</span></div></div>
+            {(recent.length > 0 || status === "empty") && <span className="wd-record-count">{source.recordCount} 条</span>}
+          </header>
+          <div className="wd-report">
+            <dl className="wd-dates">
+              <div><dt><Clock3 size={14} aria-hidden="true" />最近检查（MYT）</dt><dd>{formatDate(source.checkedAt)}</dd></div>
+              <div><dt>下次计划检查（MYT）</dt><dd>{source.nextCheckAt ? formatDate(source.nextCheckAt) : status === "unconfigured" ? "未排期" : "等待排期"}</dd></div>
+            </dl>
+            <div className={`wd-result-note${isAttention(status) ? " wd-result-warn" : ""}`}>
+              {isAttention(status) ? <CircleAlert size={17} aria-hidden="true" /> : <Activity size={17} aria-hidden="true" />}
+              <p>{hints[status]}</p>
+            </div>
+            {recent.length > 0 && <>
+              <div className="wd-records-meta"><span>{full?.state === "ready" ? "全部" : "最近"} {displayed.length} 条</span><span>上次成功读取（MYT） {formatDate(source.verifiedAt)}</span></div>
+              <table className="wd-records"><thead><tr><th scope="col">提款金额</th><th scope="col">来源公布时间（MYT）</th></tr></thead>
+                <tbody>{displayed.map((row, index) => <tr key={index}><td><span>{row.currency}</span> {row.amount}</td><td>{row.occurredAt ? formatDate(row.occurredAt) : "来源未提供"}</td></tr>)}</tbody>
+              </table>
+              {snapshot && <div className="wd-form-actions">
+                <button type="button" className="cms-secondary" aria-expanded={full?.state === "ready"}
+                  disabled={full?.state === "loading"} onClick={full?.state === "ready" ? collapse : () => void loadRecords()}>
+                  {full?.state === "ready" ? "收起记录" : full?.state === "loading" ? "正在读取全部记录…" : `查看全部 ${source.recordCount} 条`}
+                </button>
+                {full?.state === "error" && <p className="wd-records-meta" role="alert">{full.feedback.message}
+                  {full.feedback.expired && <a className="cms-reauth" href={signInPath} target="_top">重新登入 ↗</a>}
+                </p>}
+              </div>}
+            </>}
+          </div>
+        </section>
+      </div> : <div className="wd-card wd-detail-empty"><Database size={22} aria-hidden="true" /><p>{sources === null ? "正在等待读取结果。" : "有已上架的品牌后，可在这里设置提款来源。"}</p></div>}
     </div>
   </section>;
 }

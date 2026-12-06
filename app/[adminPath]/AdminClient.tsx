@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, CalendarClock, Check, ChevronDown, ChevronRight, CircleHelp, ExternalLink, Eye, FileText, ImageIcon, KeyRound, LayoutGrid, LoaderCircle, Megaphone, MessageCircle, Plus, Search, Send, Settings2, ShieldCheck, Sparkles, Trash2, Upload, UserRound, Video, X, Pencil, Globe, LockKeyhole, LogOut, Orbit, Sun, Gamepad2, Moon, Triangle } from "lucide-react";
-import { DEFAULT_PROMOTION_DAYS, effectiveBrandCategory, isBrandPublished, isSafeSocialUrl, isValidPromotionStart, type Brand, type SiteSettings } from "../lib/directory";
+import { DEFAULT_PROMOTION_DAYS, effectiveBrandCategory, isBrandPublished, isSafeSocialUrl, isValidPromotionStart, type Brand, type ManagedBrand, type SiteSettings } from "../lib/directory";
 import { isSafeImageUrl, isUploadedImageUrl } from "../lib/image-url";
 import { brandScheduleInput, malaysiaDateTimeInput } from "../lib/brand-schedule-input";
 import { AdminThemeToggle, useAdminTheme } from "../components/AdminTheme";
@@ -83,7 +83,7 @@ const expiryFormat = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Kuala_Lumpur", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
-const emptyBrand = (): Brand => ({ id: "", name: "", slug: "", category: "All", promotionDays: null, promotionStartsAt: null, promotionExpiresAt: null, tagline: "", description: "", color: "#d3b477", icon: "sparkles", imageUrl: "", featured: false, published: false, sortOrder: 10, link: "" });
+const emptyBrand = (): ManagedBrand => ({ id: "", name: "", slug: "", category: "All", promotionDays: null, promotionStartsAt: null, promotionExpiresAt: null, tagline: "", description: "", color: "#d3b477", icon: "sparkles", imageUrl: "", featured: false, published: false, sortOrder: 10, link: "", withdrawalUrl: null });
 
 function BrandIcon({ value }: { value: string }) {
   const Icon = ({ sparkles: Sparkles, orbit: Orbit, sun: Sun, gamepad: Gamepad2, moon: Moon, triangle: Triangle } as const)[value as "sparkles"] || Sparkles;
@@ -206,7 +206,7 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
   const telegramSection = telegramNavigation.some(item => item.section === section);
   const telegramView = telegramViews[section];
   const { title, description } = sections[section];
-  const [brands, setBrands] = useState<Brand[]>([]);
+  const [brands, setBrands] = useState<ManagedBrand[]>([]);
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | PublicationStatus>("all");
@@ -219,7 +219,8 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
   const [imageNames, setImageNames] = useState<Partial<Record<ImageField, string>>>({});
   const [brandPhotoName, setBrandPhotoName] = useState("");
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [editing, setEditing] = useState<Brand | null>(null);
+  const [editing, setEditing] = useState<ManagedBrand | null>(null);
+  const sourceAtOpen = useRef<string | null>(null);
   const [promotionStartInput, setPromotionStartInput] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const [deleting, setDeleting] = useState<Brand | null>(null);
@@ -244,7 +245,7 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
   async function load() {
     setLoading(true); setError("");
     try {
-      const data = await request<{ brands: Brand[]; settings: SiteSettings }>("/api/admin/brands");
+      const data = await request<{ brands: ManagedBrand[]; settings: SiteSettings }>("/api/admin/brands");
       setBrands(data.brands); setSettings(data.settings); setNow(Date.now()); setLoaded(true); setSessionExpired(false);
     } catch (err) { fail(err, "加载失败"); }
     finally { setLoading(false); }
@@ -263,10 +264,11 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
   }, [brands, now]);
 
   function notify(message: string) { setSessionExpired(false); setError(""); setSuccess(message); }
-  function openEditor(brand?: Brand) {
+  function openEditor(brand?: ManagedBrand) {
     if (busy || !loaded) return;
     setError(""); setBrandPhotoName(""); setNow(Date.now());
     setPromotionStartInput(malaysiaDateTimeInput(brand?.promotionStartsAt));
+    sourceAtOpen.current = brand?.withdrawalUrl ?? null;
     setEditing(brand ? { ...brand } : emptyBrand());
   }
   async function saveBrand(event: React.FormEvent) {
@@ -279,28 +281,42 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
     }
     setBusy(true); setError("");
     try {
-      const { id: _id, publishAt: _publishAt, promotionExpiresAt: _expires, promotionStartsAt: _starts, scheduledCategory: _scheduledCategory, promotionDays, ...fields } = editing;
+      const { id: _id, publishAt: _publishAt, promotionExpiresAt: _expires, promotionStartsAt: _starts, scheduledCategory: _scheduledCategory, promotionDays, withdrawalUrl, ...fields } = editing;
+      const nextUrl = withdrawalUrl?.trim() || null;
       const durationChanged = !originalEditing || originalEditing.category !== editing.category || originalEditing.promotionDays !== promotionDays;
       const payload = {
         ...fields,
+        ...(nextUrl === sourceAtOpen.current ? {} : { withdrawalSourceChange: { url: nextUrl, expectedUrl: sourceAtOpen.current } }),
         ...(durationChanged ? { promotionDays: editing.category === "All" ? null : promotionDays } : {}),
         ...brandScheduleInput(editing, originalEditing, promotionStartInput),
         slug: editing.slug || editing.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
       };
-      const result = await request<{ brand: Brand }>(editing.id ? `/api/admin/brands/${encodeURIComponent(editing.id)}` : "/api/admin/brands", editing.id ? "PUT" : "POST", payload);
+      const result = await request<{ brand: ManagedBrand }>(editing.id ? `/api/admin/brands/${encodeURIComponent(editing.id)}` : "/api/admin/brands", editing.id ? "PUT" : "POST", payload);
       setBrands(current => [...current.filter(item => item.id !== result.brand.id), result.brand].sort((a, b) => a.sortOrder - b.sortOrder));
       const status = publicationStatus(result.brand);
       setNow(Date.now());
       setEditing(null);
       notify(status === "scheduled" ? scheduledPublicationMessage(result.brand) : status === "published" ? "品牌已保存，前台会显示最新内容。" : "品牌草稿已保存。");
-    } catch (err) { fail(err, "保存失败"); }
+    } catch (err) {
+      if (editing.id && err instanceof RequestError && err.status === 409 && err.message.includes("提款来源")) {
+        try {
+          const latest = (await request<{ brands: ManagedBrand[] }>("/api/admin/brands")).brands;
+          const saved = latest.find(item => item.id === editing.id);
+          if (saved) {
+            setBrands(latest); sourceAtOpen.current = saved.withdrawalUrl;
+            setEditing(current => current && current.id === saved.id ? { ...current, withdrawalUrl: saved.withdrawalUrl } : current);
+            setError("提款来源已被更改。已载入最新来源，其他输入已保留。请核对后再保存。");
+          } else fail(err, "保存失败");
+        } catch (refreshError) { fail(refreshError, "读取最新提款来源失败，请重新打开编辑器。"); }
+      } else fail(err, "保存失败");
+    }
     finally { setBusy(false); }
   }
-  async function toggle(brand: Brand, field: "published" | "featured") {
+  async function toggle(brand: ManagedBrand, field: "published" | "featured") {
     if (busy) return; setBusy(true); setError("");
     try {
-      const { id: _id, publishAt: _publishAt, promotionExpiresAt: _expires, promotionStartsAt: _starts, scheduledCategory: _scheduledCategory, promotionDays: _days, ...fields } = brand;
-      const { brand: saved } = await request<{ brand: Brand }>(`/api/admin/brands/${encodeURIComponent(brand.id)}`, "PUT", { ...fields, [field]: !brand[field] });
+      const { id: _id, publishAt: _publishAt, promotionExpiresAt: _expires, promotionStartsAt: _starts, scheduledCategory: _scheduledCategory, promotionDays: _days, withdrawalUrl: _source, ...fields } = brand;
+      const { brand: saved } = await request<{ brand: ManagedBrand }>(`/api/admin/brands/${encodeURIComponent(brand.id)}`, "PUT", { ...fields, [field]: !brand[field] });
       setBrands(current => current.map(item => item.id === saved.id ? saved : item));
       setNow(Date.now());
       const status = publicationStatus(saved);
@@ -503,7 +519,11 @@ export default function AdminClient({ displayName, signInPath }: { displayName: 
         <small className="cms-photo-hint">支持 JPG、PNG、GIF、WebP，每张最多 5 MB。上传后点击「保存品牌」生效。</small>
         {brandPhotoName && <div className="cms-image-filename" role="status"><Check size={14} />已上传 {brandPhotoName}</div>}
         <label>品牌图片 URL<input type="text" inputMode="url" autoComplete="off" spellCheck={false} maxLength={1000} value={editing.imageUrl} onChange={event => { setEditing({ ...editing, imageUrl: event.target.value }); setBrandPhotoName(""); }} placeholder="也可输入公开的图片地址" /></label>
-      </div><label className="cms-wide">品牌链接<input type="url" maxLength={1000} value={editing.link} onChange={event => setEditing({ ...editing, link: event.target.value })} placeholder="https://..." /><small>可选，留空时仅展示详情。</small></label></div>
+      </div><label className="cms-wide">品牌访问链接<input type="url" maxLength={1000} value={editing.link} onChange={event => setEditing({ ...editing, link: event.target.value })} placeholder="https://…" /><small>顾客点击前台的品牌按钮时打开此网址。留空只展示品牌详情。</small></label>
+      <label className="cms-wide">实时提款来源网址<input type="url" inputMode="url" autoComplete="off" spellCheck={false} maxLength={2048}
+        value={editing.withdrawalUrl ?? ""} onChange={event => setEditing({ ...editing, withdrawalUrl: event.target.value || null })} placeholder="https://…" />
+        <small>仅后台使用。填入公开显示 Live Withdraw 的网页或数据网址。留空会停用该品牌的提款检查。</small>
+      </label></div>
       <div className="cms-switches"><label>
         <span><strong>{autoPublishesOnSave || publishesDraftAtStart ? "定时上线" : "上架品牌"}</strong><small>{publicationHint}</small></span>
         <input type="checkbox" checked={editing.published || autoPublishesOnSave} disabled={autoPublishesOnSave}

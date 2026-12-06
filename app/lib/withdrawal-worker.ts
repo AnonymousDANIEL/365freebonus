@@ -1,5 +1,5 @@
 import { readBrandWithdrawals, WithdrawalRegionRestrictedError } from "./withdrawal-source";
-import { claimWithdrawalSources, finishWithdrawalCheck, type WithdrawalClaim } from "./withdrawal-store";
+import { claimWithdrawalSources, finishWithdrawalCheck, getWithdrawalSourceCoverage, type WithdrawalClaim } from "./withdrawal-store";
 
 const runtime = globalThis as typeof globalThis & { brandWithdrawalWorkerStarted?: boolean };
 const PARALLEL_SOURCES = 2;
@@ -7,6 +7,10 @@ const PARALLEL_SOURCES = 2;
 export function startWithdrawalWorker() {
   if (runtime.brandWithdrawalWorkerStarted) return;
   runtime.brandWithdrawalWorkerStarted = true;
+  try {
+    const { configured, published } = getWithdrawalSourceCoverage();
+    console.info("Withdrawal sources configured", configured, "of", published, "published brands");
+  } catch { /* Discovery and retries continue independently of this startup diagnostic. */ }
   let active = 0;
   let storeErrorReported = false;
   function reportStoreError() {
@@ -15,7 +19,7 @@ export function startWithdrawalWorker() {
   }
   async function refresh(claim: WithdrawalClaim) {
     try {
-      const records = await readBrandWithdrawals(claim.fetchUrl);
+      const records = await readBrandWithdrawals(claim.url);
       finishWithdrawalCheck(claim, records ?? "unsupported");
     } catch (error) {
       try { finishWithdrawalCheck(claim, error instanceof WithdrawalRegionRestrictedError ? "region-restricted" : "failed"); }

@@ -9,7 +9,7 @@ import ts from 'typescript';
 const fixture = mkdtempSync(path.join(tmpdir(), 'public-brand-pages-'));
 writeFileSync(path.join(fixture, 'package.json'), '{"type":"commonjs"}');
 for (const source of ['app/lib/directory.ts', 'app/lib/brand-links.ts', 'app/lib/public-brand-pages.ts',
-  'app/lib/sqlite.ts', 'app/lib/server-directory.ts', 'app/lib/auth-core.ts', 'app/robots.ts', 'app/sitemap.ts']) {
+  'app/lib/sqlite.ts', 'app/lib/withdrawal-fetch.ts', 'app/lib/server-directory.ts', 'app/lib/auth-core.ts', 'app/robots.ts', 'app/sitemap.ts']) {
   const output = path.join(fixture, source.replace(/\.ts$/, '.js'));
   mkdirSync(path.dirname(output), { recursive: true });
   writeFileSync(output, ts.transpileModule(readFileSync(new URL(`../${source}`, import.meta.url), 'utf8'), {

@@ -25,7 +25,7 @@ const panelNames=['TelegramGroupSettings','TelegramScheduledMessages','TelegramH
 
 // Render the actual navigation with controlled hooks and stub leaf panels. These
 // tests exercise click handlers and rerenders without a login, browser or writes.
-function harness(){
+function harness(brandRows=[]){
   const hooks=[],effects=[],calls=[];
   let cursor=0,tree,timer=0;
   const jsx=(type,props,key)=>({type,props:props||{},key});
@@ -48,7 +48,18 @@ function harness(){
     if(name.startsWith('./'))return{default:`test:${name.slice(2)}`};
     throw Error(`Unexpected import ${name}`);
   },Date,Error,Intl,AbortController,Blob,
-    async fetch(url,options={}){calls.push({url,method:options.method||'GET'});return{ok:true,json:async()=>({brands:[],settings})};},
+    async fetch(url,options={}){
+      const method=options.method||'GET', body=options.body?JSON.parse(options.body):null;
+      calls.push({url,method,body});
+      if(method==='PUT'){
+        const i=brandRows.findIndex(row=>url.endsWith('/'+row.id));
+        if(i<0)throw Error('Unknown brand');
+        const {withdrawalSourceChange,...details}=body;
+        brandRows[i]={...brandRows[i],...details,...(withdrawalSourceChange?{withdrawalUrl:withdrawalSourceChange.url}:{})};
+        return{ok:true,json:async()=>({brand:brandRows[i]})};
+      }
+      return{ok:true,json:async()=>({brands:brandRows,settings})};
+    },
     setTimeout(){return ++timer;},clearTimeout(){},window:{setTimeout(){return ++timer;},clearTimeout(){},location:{assign(){throw Error('Unexpected navigation');}}},
   });
   function render(){cursor=0;tree=moduleObject.exports.default({displayName:'Fixture owner',signInPath:'/fixture-sign-in'});for(const effect of effects.splice(0))effect();return tree;}
@@ -130,5 +141,27 @@ test('brand, website, announcement and security roots remain independently reach
     }
     assert.ok(h.nodes(h.nav()).some(node=>node.type==='a'&&node.props.href==='/'&&h.text(node).includes('查看前台')));
     assert.ok(h.calls.every(call=>call.method==='GET'));
+  }finally{h.close();}
+});
+
+test('brand editor sends source changes only when the independent withdrawal field is edited',async()=>{
+  const original='https://provider.example/withdrawals';
+  const h=harness([{id:'item',name:'Listed',slug:'listed',link:'https://visit.example/RF12',withdrawalUrl:original,
+    tagline:'Hello',description:'Description',category:'All',promotionDays:null,promotionExpiresAt:null,
+    icon:'sparkles',color:'#aabbcc',imageUrl:'',sortOrder:1,published:true,featured:false}]);
+  const open=()=>h.click(h.nodes().find(node=>node.props['aria-label']==='编辑 Listed'));
+  const input=label=>h.nodes(h.nodes().find(node=>node.type==='label'&&h.text(node).startsWith(label))).find(node=>node.type==='input');
+  const save=async()=>{await h.nodes().find(node=>node.type==='dialog').props.children.props.onSubmit({preventDefault(){}});await h.ready();return h.calls.filter(call=>call.method==='PUT').at(-1).body;};
+  try{
+    await h.ready();open();
+    assert.equal(input('品牌访问链接').props.value,'https://visit.example/RF12');
+    assert.equal(input('实时提款来源网址').props.value,original);
+    input('品牌访问链接').props.onChange({target:{value:'https://visit.example/RF99'}});h.render();
+    let body=await save();assert.equal(body.link,'https://visit.example/RF99');assert.equal('withdrawalUrl' in body,false);assert.equal('withdrawalSourceChange' in body,false);
+    open();input('实时提款来源网址').props.onChange({target:{value:'https://provider.example/live'}});h.render();
+    body=await save();assert.deepEqual(body.withdrawalSourceChange,{url:'https://provider.example/live',expectedUrl:original});
+    open();input('实时提款来源网址').props.onChange({target:{value:''}});h.render();
+    body=await save();assert.deepEqual(body.withdrawalSourceChange,{url:null,expectedUrl:'https://provider.example/live'});
+    assert.equal(body.link,'https://visit.example/RF99');
   }finally{h.close();}
 });

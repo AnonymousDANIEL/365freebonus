@@ -46,7 +46,7 @@ function put(value, headers = {}) {
 }
 
 test("private source settings require a signed-in administrator and same-origin JSON mutations", async () => {
-  for (const res of [await routes.GET(new Request(endpoint)), await put(input)]) {
+  for (const res of [await routes.GET(new Request(endpoint)), await routes.GET(new Request(endpoint + "?recordsFor=alpha")), await put(input)]) {
     assert.equal(res.status, 401); assert.equal(res.headers.get("cache-control"), "no-store");
   }
   auth.user = { username: "test-admin" };
@@ -55,11 +55,39 @@ test("private source settings require a signed-in administrator and same-origin 
   assert.equal((await put({ brandId: "alpha", url: input.url })).status, 400);
   assert.equal((await put({ ...input, url: "https://10.0.0.1/" })).status, 400);
   const got = await routes.GET(new Request(endpoint)); assert.equal(got.status, 200);
-  assert.equal((await got.json()).sources[0].customUrl, null);
+  const idle = (await got.json()).sources[0];
+  assert.deepEqual([idle.status, idle.customUrl, idle.effectiveUrl, idle.nextCheckAt, idle.recentRecords], ["unconfigured", null, null, null, []]);
   const saved = await put(input); assert.equal(saved.status, 200); assert.equal(saved.headers.get("cache-control"), "no-store");
   const row = (await saved.json()).sources[0]; assert.equal(row.customUrl, input.url); assert.equal(row.brandName, "Alpha");
   assert.equal(row.status, "pending");
   assert.equal((await put({ ...input, url: null })).status, 409);
   const restored = await put({ ...input, url: null, expectedUrl: input.url });
-  assert.equal(restored.status, 200); assert.equal((await restored.json()).sources[0].customUrl, null);
+  assert.equal(restored.status, 200);
+  const cleared = (await restored.json()).sources[0];
+  assert.deepEqual([cleared.status, cleared.effectiveUrl, cleared.brandUrl], ["unconfigured", null, "https://alpha.example/"]);
+});
+
+test("the private details endpoint returns only the selected brand's entire current snapshot", async () => {
+  const details = query => routes.GET(new Request(endpoint + query));
+  auth.user = null;
+  assert.equal((await details("?recordsFor=")).status, 401);
+  auth.user = { username: "test-admin" };
+  for (const invalid of ["?recordsFor=", "?recordsFor=%20", "?recordsFor=alpha&recordsFor=beta", "?recordsFor=" + "x".repeat(129)]) {
+    assert.equal((await details(invalid)).status, 400);
+  }
+  assert.equal((await details("?recordsFor=missing")).status, 404);
+  const cleared = await details("?recordsFor=alpha");
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(await cleared.json(), { brandId: "alpha", verifiedAt: null, records: [] });
+  const store = require(path.join(root, "app/lib/withdrawal-store.js")), now = Date.now();
+  store.saveAdminWithdrawalSource("alpha", input.url, null, now, db);
+  const [claim] = store.claimWithdrawalSources(1, now, db);
+  const rows = Array.from({ length: 12 }, (_, i) => ({ key: "private-" + i, amount: (i + 1) + ".20", currency: "MYR", occurredAt: null }));
+  store.finishWithdrawalCheck(claim, rows, now, db);
+  const res = await details("?recordsFor=alpha");
+  assert.equal(res.status, 200); assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal((await (await details("")).json()).sources[0].recentRecords.length, 10);
+  assert.deepEqual(await res.json(), { brandId: "alpha", records: rows.map(({ key, ...rest }) => rest), verifiedAt: now });
+  db.exec("UPDATE brands SET published=0 WHERE id='alpha'");
+  assert.equal((await details("?recordsFor=alpha")).status, 404);
 });

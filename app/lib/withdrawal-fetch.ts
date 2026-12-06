@@ -33,6 +33,17 @@ export function publicWithdrawalUrl(value: string) {
   return url;
 }
 
+/** Shared validation for withdrawal sources configured from either admin form. */
+export function normalizeWithdrawalSourceUrl(value: string | null): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 2048 || !/^https:\/\//i.test(value) || /[\u0000-\u0020\u007f\\]/.test(value)) {
+    throw new Error("Invalid public withdrawal source");
+  }
+  const normalized = publicWithdrawalUrl(value).href;
+  if (normalized.length > 2048) throw new Error("Invalid public withdrawal source");
+  return normalized;
+}
+
 // Validate the exact DNS answers used by the TLS socket, including after redirects.
 // Keep the hostname in the HTTPS request for certificate verification and SNI.
 const lookupPublic: LookupFunction = (hostname, options, callback) => {
