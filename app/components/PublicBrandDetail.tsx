@@ -2,12 +2,14 @@ import type { Brand, SiteSettings } from "../lib/directory";
 import { isSafeSocialUrl } from "../lib/directory";
 import { isSafeImageUrl } from "../lib/image-url";
 import { defaultAvatarImageUrl } from "../lib/brand-media";
+import type { PublicWithdrawalFeed } from "../lib/withdrawal-types";
+import LiveWithdrawals from "./LiveWithdrawals";
 import "./public-brand-detail.css";
 
-type Props = { brand: Brand; settings: SiteSettings };
+type Props = { brand: Brand; settings: SiteSettings; withdrawals: PublicWithdrawalFeed };
 
 /** The listing is rendered as text from the public CMS record, without invented offer claims. */
-export default function PublicBrandDetail({ brand, settings }: Props) {
+export default function PublicBrandDetail({ brand, settings, withdrawals }: Props) {
   const image = brand.imageUrl && isSafeImageUrl(brand.imageUrl) ? brand.imageUrl : "";
   const avatar = settings.avatarImageUrl && isSafeImageUrl(settings.avatarImageUrl)
     ? settings.avatarImageUrl : defaultAvatarImageUrl;
@@ -64,6 +66,7 @@ export default function PublicBrandDetail({ brand, settings }: Props) {
           </aside>
         </div>
       </article>
+      <LiveWithdrawals key={brand.slug} brandSlug={brand.slug} brandName={brand.name} initialFeed={withdrawals} lang="EN" />
     </main>
 
     <footer className="brand-detail-footer">

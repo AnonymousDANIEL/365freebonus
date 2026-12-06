@@ -19,9 +19,11 @@ const settings = (extra = {}) => ({ name: '365 Free Bonus', eyebrow: '', headlin
   avatarImageUrl: '/brand/gift-avatar.webp', coverImageUrl: '', telegramEnabled: false, telegramUrl: '', whatsappEnabled: false,
   whatsappUrl: '', facebookEnabled: false, facebookUrl: '', ...extra });
 
-function harness({ brands = [brand()], siteSettings = settings(), loadError, adminPath = '/secret-admin' } = {}) {
+function harness({ brands = [brand()], siteSettings = settings(), loadError,
+  feedFor = () => ({ items: [], checkedAt: null, stale: false }), adminPath = '/secret-admin' } = {}) {
   const modules = new Map();
   let reads = 0, authCalls = 0;
+  const feedReads = [];
   const cached = fn => {
     const values = new Map();
     return (...args) => { const key = JSON.stringify(args); if (!values.has(key)) values.set(key, fn(...args)); return values.get(key); };
@@ -44,6 +46,10 @@ function harness({ brands = [brand()], siteSettings = settings(), loadError, adm
         async requireChatGPTUser(value) { authCalls++; assert.equal(value, adminPath); return { displayName: 'Fixture admin' }; },
       };
       if (name.endsWith('/auth-core')) return { getAdminPath: () => adminPath };
+      if (name.endsWith('/withdrawal-store')) return { getPublicBrandWithdrawalFeed(slug) {
+        feedReads.push(slug);
+        return feedFor(slug);
+      } };
       if (name.endsWith('/server-directory')) return { async readDirectory(includeDrafts, now, providedAdminPath) {
         reads++; assert.equal(includeDrafts, false); assert.equal(typeof now, 'number'); assert.equal(providedAdminPath, adminPath);
         if (loadError) throw loadError;
@@ -53,7 +59,7 @@ function harness({ brands = [brand()], siteSettings = settings(), loadError, adm
       if (name === './AdminWorkspace') return { default: ({ displayName }) => React.createElement('main', { 'data-admin': true }, displayName) };
       if (name.endsWith('.css')) return {};
       if (name.startsWith('.')) return load(path.relative(project, path.resolve(path.dirname(filename), name + (path.extname(name) ? '' : '.ts')))
-        .replace(/PublicBrandDetail\.ts$/, 'PublicBrandDetail.tsx'));
+        .replace(/(PublicBrandDetail|LiveWithdrawals)\.ts$/, '$1.tsx'));
       throw new Error(`Unexpected import: ${name}`);
     }, Date, URL, Intl, Map, Set, console });
     return module.exports;
@@ -62,7 +68,7 @@ function harness({ brands = [brand()], siteSettings = settings(), loadError, adm
   const args = slug => ({ params: Promise.resolve({ adminPath: slug }) });
   return { metadata: slug => route.generateMetadata(args(slug)),
     async html(slug) { return renderToStaticMarkup(await route.default(args(slug))); },
-    counts: () => ({ reads, authCalls }) };
+    feedReads, counts: () => ({ reads, authCalls }) };
 }
 
 test('an informative public brand has distinct metadata, canonical and actual server-rendered listing content', async () => {
@@ -84,6 +90,35 @@ test('an informative public brand has distinct metadata, canonical and actual se
   assert.deepEqual(h.counts(), { reads: 1, authCalls: 0 }, 'metadata and body share one request snapshot');
 });
 
+test('each detail page renders its own withdrawal list between the brand information and footer', async () => {
+  const second = brand({ id: 'beta', slug: 'beta', name: 'Beta', description: 'Beta posts a separate public summary explaining its provider services and available facilities.' });
+  const gameBySlug = { 'alpha-brand': 'META2', beta: 'JILI' };
+  const h = harness({ brands: [brand(), second], feedFor(slug) {
+    return { checkedAt: 1_800_000_000_000, stale: false, items: [{
+      id: 'public-id', brandName: slug, brandSlug: slug, logoUrl: '', amount: '1234.56', currency: 'MYR',
+      game: gameBySlug[slug], occurredAt: null, checkedAt: 1_800_000_000_000, stale: false,
+    }] };
+  } });
+  await h.metadata('beta');
+  assert.deepEqual(h.feedReads, [], 'metadata does not load financial data');
+  for (const [slug, expected, excluded] of [['alpha-brand', 'META2', 'JILI'], ['beta', 'JILI', 'META2']]) {
+    const html = await h.html(slug);
+    const section = html.indexOf('id="withdrawals"');
+    assert.ok(section > html.indexOf('class="brand-detail-content-grid"'));
+    assert.ok(section < html.indexOf('class="brand-detail-footer"'));
+    assert.ok(html.includes(expected) && html.includes('1,234.56') && !html.includes(excluded));
+  }
+  assert.deepEqual(h.feedReads, ['alpha-brand', 'beta']);
+});
+
+test('brand details survive a feed outage and respect a brand withdrawn during the request', async () => {
+  const h = harness({ feedFor() { throw new Error('fixture storage error'); } });
+  const html = await h.html('alpha-brand');
+  assert.ok(html.includes(brand().description));
+  assert.match(html, /Withdrawal records are temporarily unavailable/);
+  await assert.rejects(harness({ feedFor: () => null }).html('alpha-brand'), /NOT_FOUND/);
+});
+
 test('missing and reserved brand paths produce notFound without rendering a successful placeholder', async () => {
   const h = harness();
   await assert.rejects(h.metadata('unknown-brand'), /NOT_FOUND/);
@@ -91,6 +126,7 @@ test('missing and reserved brand paths produce notFound without rendering a succ
   await assert.rejects(h.html('admin'), /NOT_FOUND/);
   await assert.rejects(h.html('invalid%2Fslug'), /NOT_FOUND/);
   assert.equal(h.counts().authCalls, 0);
+  assert.deepEqual(h.feedReads, []);
 });
 
 test('thin and duplicated public listings retain the legacy anchor redirect and cannot be indexed', async () => {
@@ -109,6 +145,7 @@ test('admin route keeps authentication and noindex and never loads public brand 
   assert.equal(metadata.alternates, undefined);
   assert.match(await h.html('secret-admin'), /Fixture admin/);
   assert.deepEqual(h.counts(), { reads: 0, authCalls: 1 });
+  assert.deepEqual(h.feedReads, []);
 });
 
 test('data failures propagate instead of becoming a normal indexable success page', async () => {

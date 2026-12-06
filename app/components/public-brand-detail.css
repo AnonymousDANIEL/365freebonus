@@ -16,7 +16,8 @@
 .public-brand-detail .brand-detail-breadcrumb { margin-block: 28px; }
 .public-brand-detail .brand-detail-breadcrumb ol { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 0; list-style: none; font-size: 11px; color: var(--muted); }
 .public-brand-detail .brand-detail-breadcrumb [aria-current] { color: var(--text); overflow-wrap: anywhere; }
-.public-brand-detail .brand-detail-article { padding-bottom: 64px; }
+.public-brand-detail .brand-detail-article { padding-bottom: clamp(32px, 4vw, 52px); }
+.public-brand-detail .brand-detail-main > .withdrawals { width: 100%; max-width: none; margin-inline: 0; padding-inline: 0; }
 .public-brand-detail .brand-detail-hero { display: grid; grid-template-columns: minmax(240px, .8fr) minmax(0, 1.2fr); align-items: center; gap: 64px; padding-block: 12px 50px; }
 .public-brand-detail .brand-detail-art {
   position: relative;

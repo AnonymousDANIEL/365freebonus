@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { normalizeWithdrawalSourceUrl } from "./withdrawal-fetch";
 import { getSqlite } from "./sqlite";
 import { publicBrandDetailPath } from "./public-brand-pages";
@@ -45,6 +45,11 @@ function initializeDirectory() {
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
   return db;
+}
+
+/** Validator for the rendered public directory, including visible promotion and publication changes. */
+export function publicDirectoryETag(json: string): string {
+  return 'W/"' + createHash("sha256").update(json).digest("base64url") + '"';
 }
 
 export async function readDirectory(includeDrafts = false, now = Date.now(), adminPath?: string): Promise<DirectoryData> {

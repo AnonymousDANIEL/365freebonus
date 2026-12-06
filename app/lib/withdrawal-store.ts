@@ -292,21 +292,22 @@ export function finishWithdrawalCheck(claim: WithdrawalClaim, outcome: Withdrawa
   });
 }
 
-/** Reads local snapshots only. Each result is joined to its currently published brand and link. */
-export function getPublicWithdrawalFeed(now = Date.now(), db = getSqlite()): PublicWithdrawalFeed {
-  ensureSchema(db, now);
+/** Reads local snapshots only. The brand filter is applied before aggregation and before the row limit. */
+function readPublicFeed(db: DatabaseSync, now: number, slug?: string): PublicWithdrawalFeed {
   const cutoff = now - RETENTION, late = now - 3 * MINUTE;
+  const brandFilter = slug === undefined ? "" : " AND b.slug=?";
+  const brandArgs = slug === undefined ? [] : [slug];
   const sources = db.prepare(`SELECT MAX(s.verified_at) AS checkedAt,
       MAX(s.failures>0 OR (s.verified_at>0 AND s.verified_at<?)) AS delayed,
       COUNT(*) FILTER (WHERE s.region_restricted_at>0) AS restrictedSources, MAX(s.region_restricted_at) AS lastAttemptAt
-    FROM withdrawal_sources s JOIN brands b ON ${currentSource} WHERE ${visible}`)
-    .get(late, now) as { checkedAt: number | null; delayed: number | null; restrictedSources: number; lastAttemptAt: number | null };
+    FROM withdrawal_sources s JOIN brands b ON ${currentSource} WHERE ${visible}${brandFilter}`)
+    .get(late, now, ...brandArgs) as { checkedAt: number | null; delayed: number | null; restrictedSources: number; lastAttemptAt: number | null };
   const rows = db.prepare(`SELECT r.id,b.name AS brandName,b.slug AS brandSlug,b.image_url AS logoUrl,
       r.amount,r.currency,r.game,r.occurred_at AS occurredAt,r.last_seen_at AS checkedAt,
       (s.failures>0 OR s.verified_at<?) AS stale
     FROM withdrawal_records r JOIN withdrawal_sources s ON s.brand_id=r.brand_id JOIN brands b ON ${currentSource}
-    WHERE ${visible} AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
-    ORDER BY r.first_seen_at DESC,r.arrival_order DESC LIMIT 500`).all(late, now, cutoff, cutoff) as {
+    WHERE ${visible}${brandFilter} AND s.verified_at>=? AND COALESCE(r.occurred_at,r.first_seen_at)>=?
+    ORDER BY r.first_seen_at DESC,r.arrival_order DESC LIMIT ?`).all(late, now, ...brandArgs, cutoff, cutoff, slug === undefined ? 500 : MAX_SOURCE_ROWS) as {
       id: string; brandName: string; brandSlug: string; logoUrl: string; amount: string; currency: string; game: string | null;
       occurredAt: number | null; checkedAt: number; stale: number;
     }[];
@@ -316,4 +317,16 @@ export function getPublicWithdrawalFeed(now = Date.now(), db = getSqlite()): Pub
     items, checkedAt, stale: items.some(item => item.stale) || (!items.length && sources.delayed === 1),
     ...(sources.restrictedSources && sources.lastAttemptAt ? { restrictedSources: sources.restrictedSources, lastAttemptAt: sources.lastAttemptAt } : {}),
   };
+}
+
+export function getPublicWithdrawalFeed(now = Date.now(), db = getSqlite()): PublicWithdrawalFeed {
+  ensureSchema(db, now);
+  return readPublicFeed(db, now);
+}
+
+/** A visible brand without records still has its own empty list. Hidden and unknown brands return null. */
+export function getPublicBrandWithdrawalFeed(slug: string, now = Date.now(), db = getSqlite()): PublicWithdrawalFeed | null {
+  ensureSchema(db, now);
+  if (!db.prepare(`SELECT 1 FROM brands b WHERE b.slug=? AND ${visible}`).get(slug, now)) return null;
+  return readPublicFeed(db, now, slug);
 }

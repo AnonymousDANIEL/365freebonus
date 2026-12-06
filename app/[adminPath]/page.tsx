@@ -9,6 +9,8 @@ import { PUBLIC_SITE_URL } from "../lib/public-brand-pages";
 import { isSafeImageUrl } from "../lib/image-url";
 import { defaultAvatarImageUrl } from "../lib/brand-media";
 import PublicBrandDetail from "../components/PublicBrandDetail";
+import { getPublicBrandWithdrawalFeed } from "../lib/withdrawal-store";
+import type { PublicWithdrawalFeed } from "../lib/withdrawal-types";
 import AdminWorkspace from "./AdminWorkspace";
 
 export const dynamic = "force-dynamic";
@@ -64,12 +66,20 @@ export default async function SingleSegmentPage({ params }: Props) {
     return <AdminWorkspace displayName={user.displayName} signInPath={chatGPTSignInPath(page.adminPath)} />;
   }
   if (!page.canonicalPath) redirect(brandAnchorPath(page.brand.id));
+  let withdrawals: PublicWithdrawalFeed | null;
+  try {
+    withdrawals = getPublicBrandWithdrawalFeed(page.brand.slug);
+  } catch {
+    // The directory listing remains usable while the client retries its own brand's feed.
+    withdrawals = { items: [], checkedAt: null, stale: true };
+  }
+  if (!withdrawals) notFound();
   const breadcrumb = { "@context": "https://schema.org", "@type": "BreadcrumbList", itemListElement: [
     { "@type": "ListItem", position: 1, name: "Home", item: `${PUBLIC_SITE_URL}/` },
     { "@type": "ListItem", position: 2, name: page.brand.name, item: `${PUBLIC_SITE_URL}${page.canonicalPath}` },
   ] };
   return <>
-    <PublicBrandDetail brand={page.brand} settings={page.settings} />
+    <PublicBrandDetail brand={page.brand} settings={page.settings} withdrawals={withdrawals} />
     <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumb).replace(/</g, "\\u003c") }} />
   </>;
 }

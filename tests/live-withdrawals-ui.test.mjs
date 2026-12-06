@@ -35,7 +35,7 @@ const item = { id: 'test-row', brandSlug: 'test-brand', brandName: 'Fixture Bran
   amount: '138.40', currency: 'MYR', game: 'JILI', occurredAt: Date.UTC(2026, 11, 5, 7, 12), checkedAt, stale: false };
 const initialFeed = { items: [item], checkedAt, stale: false };
 const component = load();
-function render(feed, lang = 'EN') { return renderToStaticMarkup(React.createElement(component, { initialFeed: feed, lang })); }
+function render(feed, lang = 'EN', props = {}) { return renderToStaticMarkup(React.createElement(component, { initialFeed: feed, lang, ...props })); }
 
 test('server renders the source game, amount and original animated logo', () => {
   const html = render(initialFeed);
@@ -113,6 +113,25 @@ test('source games keep API arrival order across brands even when amounts and re
     ['META2', 'ACEWIN', 'TWOJ2']);
 });
 
+test('brand details show two columns, only their own source rows, and a true empty state', () => {
+  const foreign = { ...item, id: 'foreign', brandSlug: 'elsewhere', game: 'OTHER_GAME' };
+  const props = { brandSlug: item.brandSlug, brandName: 'Fixture Brand' };
+  const html = render({ ...initialFeed, items: [foreign, item] }, 'EN', props);
+  assert.match(html, /class="withdrawal-source-name">Fixture Brand/);
+  assert.match(html, /scope="row" class="withdrawal-game-name">JILI/);
+  assert.match(html, /<span>MYR <\/span>138\.40/);
+  assert.doesNotMatch(html, /OTHER_GAME|withdrawal-company|scope="col">Brand</);
+  assert.match(render({ ...initialFeed, items: [foreign] }, 'EN', props), /No public withdrawal records available/);
+});
+
+test('homepage links the logo and brand only when the directory approved its exact detail path', () => {
+  const withPath = path => render(initialFeed, 'EN', { brandPaths: new Map([[item.brandSlug, path]]) });
+  assert.match(withPath('/test-brand'), /<a class="withdrawal-company withdrawal-brand-link" href="\/test-brand#withdrawals">[\s\S]*?<strong>Fixture Brand<\/strong>/);
+  for (const value of ['/wrong', '//foreign.invalid/test-brand', '', undefined]) {
+    assert.doesNotMatch(withPath(value), /withdrawal-brand-link/);
+  }
+});
+
 test('first render limits rows on a long feed', () => {
   const items = Array.from({ length: 9 }, (_, i) => ({ ...item, id: `row-${i}` }));
   const html = render({ ...initialFeed, items });
@@ -125,8 +144,8 @@ test('poll failures preserve good records, hidden tabs pause, and a valid respon
   let effect, cursor = 0, timerId = 0;
   const document = { hidden: false, addEventListener: (name, callback) => listeners.set(name, callback), removeEventListener: name => listeners.delete(name) };
   const window = { setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; }, clearTimeout: id => timers.delete(id) };
-  const react = { useMemo: fn => fn(), useEffect: fn => { effect = fn; }, useState(value) {
-    const i = cursor++; states[i] ??= value; return [states[i], next => { states[i] = next; }];
+  const react = { ...React, startTransition: fn => fn(), useMemo: fn => fn(), useEffect: fn => { effect = fn; }, useState(value) {
+    const i = cursor++; states[i] ??= value; return [states[i], next => { states[i] = typeof next === 'function' ? next(states[i]) : next; }];
   } };
   const refreshed = { ...initialFeed, items: [
     { ...item, id: 'newest-row', brandName: 'Zeta', amount: '9.00', game: 'LUCKY365' },
@@ -162,4 +181,26 @@ test('poll failures preserve good records, hidden tabs pause, and a valid respon
   cleanup();
   assert.equal(timers.size, 0);
   assert.equal(listeners.size, 0);
+});
+
+test('scoped polling preserves unchanged rows and clears a revoked source without fetching the directory feed', async () => {
+  const states = [], timers = new Map(), queries = []; let effect, cursor = 0, seq = 0;
+  const document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  const window = { setTimeout(fn, delay) { timers.set(++seq, { fn, delay }); return seq; }, clearTimeout(id) { timers.delete(id); } };
+  const react = { ...React, useMemo: fn => fn(), useEffect: fn => { effect = fn; }, startTransition: fn => fn(),
+    useState(value) { const i = cursor++; states[i] ??= value; return [states[i], update => { states[i] = typeof update === 'function' ? update(states[i]) : update; }]; } };
+  const next = { ...item, id: 'fresh', amount: '1500' }, freshCheck = { ...item, checkedAt: item.checkedAt + 60_000 };
+  const res = items => ({ ok: true, json: async () => ({ ...initialFeed, checkedAt: freshCheck.checkedAt, items }) });
+  const responses = [res([freshCheck]), res([{ ...item, brandSlug: 'another' }]), res([next, freshCheck]), { status: 404, ok: false }];
+  const view = load(react, { document, window, fetch: async url => { queries.push(url); return responses.shift(); } });
+  view({ initialFeed, lang: 'EN', brandSlug: item.brandSlug }); const cleanup = effect();
+  async function poll() {
+    const [id, { fn }] = [...timers].find(([,v]) => v.delay === 60_000); timers.delete(id); await fn();
+  }
+  await poll(); assert.equal(states[0], initialFeed);  // Timestamp-only update performed no view change.
+  await poll(); assert.equal(states[0], initialFeed); assert.equal(states[1], true);
+  await poll(); assert.equal(states[0].items[1], item); assert.equal(states[0].items[0].id, 'fresh');
+  await poll(); assert.equal(states[0].items.length, 0); assert.equal(states[1], false);
+  assert.deepEqual(queries, Array(4).fill('/api/withdrawals?brand=test-brand'));
+  cleanup();
 });

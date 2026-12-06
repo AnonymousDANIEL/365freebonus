@@ -575,3 +575,31 @@ test("startup shortens old regional retries without renewing leases or changing 
     assert.deepEqual(claim(next, fresh + minute, 5).map(s => s.brandId), ["fresh"]);
   } finally { next.close(); }
 });
+
+test('individual brand feeds read their full history beyond the homepage limit and isolate check status', t => {
+  const db = database(); t.after(() => db.close());
+  for (const id of ['Older', 'A', 'B', 'C', 'D', 'E', 'Restricted', 'Unconfigured']) add(db, id);
+  db.exec("UPDATE brands SET withdrawal_url=NULL WHERE id='Unconfigured'");
+  const claims = new Map(claim(db, now, 10).map(c => [c.brandId,c]));
+  finish(db, claims.get('Older'), [{ ...row('first', '30.00'), game: 'JILI' }, { ...row('second', '20.00'), game: 'META2' }], now);
+  for (const id of ['A','B','C','D','E']) {
+    finish(db, claims.get(id), Array.from({ length: 100 }, (_, i) => row(String(i), (i + 1) + '.00')), now + 1);
+  }
+  finish(db, claims.get('Restricted'), 'region-restricted', now + 2);
+  const combined = feed(db, now + 2);
+  assert.equal(combined.items.length, 500);
+  assert.ok(combined.items.every(item => item.brandSlug !== 'older'));
+  assert.equal(combined.restrictedSources, 1);
+  const scoped = slug => store.getPublicBrandWithdrawalFeed(slug, now + 2, db);
+  const older = scoped('older');
+  assert.deepEqual(older.items.map(r => [r.brandSlug,r.game,r.amount]), [['older','JILI','30.00'],['older','META2','20.00']]);
+  assert.equal(older.checkedAt, now); assert.equal(older.stale, false);
+  assert.equal(older.restrictedSources, undefined); assert.equal(older.lastAttemptAt, undefined);
+  assert.deepEqual(scoped('restricted'), { items: [], checkedAt: null, stale: false, restrictedSources: 1, lastAttemptAt: now + 2 });
+  assert.deepEqual(scoped('unconfigured'), { items: [], checkedAt: null, stale: false });
+  assert.equal(scoped('absent'), null); assert.equal(scoped(''), null);
+  db.exec("UPDATE brands SET published=0 WHERE id='Older'");
+  assert.equal(scoped('older'), null);
+  db.prepare("UPDATE brands SET publish_at=? WHERE id='B'").run(now + minute);
+  assert.equal(scoped('b'), null);
+});

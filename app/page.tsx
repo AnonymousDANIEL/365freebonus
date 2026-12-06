@@ -7,7 +7,7 @@ import { defaultAvatarImageUrl } from './lib/brand-media';
 import { isSafeImageUrl } from './lib/image-url';
 import { readPublicPopupNotices, type PopupNotice } from './lib/popup-notices';
 import { PUBLIC_SITE_URL } from './lib/public-brand-pages';
-import { readDirectory } from './lib/server-directory';
+import { publicDirectoryETag, readDirectory } from './lib/server-directory';
 import { getPublicWithdrawalFeed } from './lib/withdrawal-store';
 import type { PublicWithdrawalFeed } from './lib/withdrawal-types';
 export const dynamic = 'force-dynamic';
@@ -67,7 +67,7 @@ export default async function Home() {
   }
   return <>
     <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(websiteSchema) }} />
-    <DirectoryClient initialData={data} initialTime={now} initialWithdrawals={withdrawals} />
+    <DirectoryClient initialData={data} initialDirectoryTag={publicDirectoryETag(JSON.stringify(data))} initialTime={now} initialWithdrawals={withdrawals} />
     {notices.length > 0 && <NoticeCarousel notices={notices} />}
   </>;
 }
