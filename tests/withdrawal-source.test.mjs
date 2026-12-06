@@ -149,3 +149,95 @@ test("a direct JSON feed supplies its own currency, filters deposits, and reject
   await assert.rejects(read(home));
   await assert.rejects(read(home));
 });
+
+const inlineLoader = '<script src="https://cdn.vefrop.com/mobile/wallet/app.js?v=7992"></script>';
+const splitHeader = '<tr><td colspan="2" class="green">DEPOSIT</td><td colspan="3" class="red">WITHDRAW</td></tr>';
+const dashboard = "https://brand.example/";
+function homepageWidget({ title = "LIVE WITHDRAW", columns = splitHeader, body, widgetClass = "" }) {
+  return `<div class="livetx-wrapper"><div id="home-livetx" class="${widgetClass}"><table>
+    <thead><tr><td class="title" colspan="5"><span class="list-type">${title}</span>
+    <div class="live main-blink-me">LIVE<span></span></div></td></tr>${columns}</thead>
+    <tbody>${body}</tbody></table></div></div>`;
+}
+// The site's theme can hide cells 1 and 2 with CSS. They still precede the withdrawal in the DOM.
+const twinRow = '<tr><td>deposit-member</td><td class="amount">RM981.35</td><td>60******123</td><td class="amount">RM25.88</td><td>Game studio</td></tr>';
+const depositOnlyRow = '<tr><td>deposit-member</td><td class="amount">RM310.00</td><td> - </td><td> - </td><td> - </td></tr>';
+function renderedTableRead(text) { return scenario([{ text }]).read(dashboard); }
+
+test("reads only the withdrawal side of the public homepage wallet from inside the table header", async () => {
+  const unrelated = '<aside><table><tr><td>Site total</td><td>RM555.15</td></tr></table></aside>';
+  const body = twinRow + depositOnlyRow + twinRow.replace("RM25.88", "RM56.05");
+  for (const title of ["LIVE WITHDRAW", "LIVE TRANSACTION"]) {
+    const html = unrelated + homepageWidget({ title, body });
+    const newer = homepageWidget({ title, body: twinRow.replace("RM25.88", "RM150.00") });
+    const { read, calls } = scenario([{ text: html }, { text: html }, { text: newer }]);
+    const rows = await read(dashboard);
+    assert.deepEqual(rows.map(({ amount, currency, occurredAt }) => [amount, currency, occurredAt]), [
+      ["25.88", "MYR", null], ["56.05", "MYR", null],
+    ]);
+    assert.deepEqual(rows.map(row => Object.keys(row).sort()), Array(2).fill(["amount", "currency", "key", "occurredAt"]));
+    assert.doesNotMatch(JSON.stringify(rows), /member|60\*|Game studio|981\.35|310\.00|555\.15/);
+    assert.deepEqual(await read(dashboard), rows);
+    assert.deepEqual((await read(dashboard)).map(row => row.amount), ["150.00"]);
+    assert.deepEqual(calls, Array(3).fill([dashboard, undefined]));
+  }
+});
+
+test("reads a rendered withdrawal-only homepage panel even with an external wallet asset and no bootstrap", async () => {
+  const row = (tag, cash) => `<tr><td>60******123<small>${tag}</small></td><td class="amount">${cash}</td><td>Game studio</td></tr>`;
+  const body = row("PLAYER WITHDRAWAL", "RM25.88") + row("PLAYER WITHDRAWAL", "RM181.62");
+  const { read, calls } = scenario([{ text: inlineLoader + homepageWidget({ columns: "", body }) }]);
+  const rows = await read(dashboard);
+  assert.deepEqual(rows.map(row => [row.amount, row.currency, row.occurredAt]), [
+    ["25.88", "MYR", null], ["181.62", "MYR", null],
+  ]);
+  assert.deepEqual(calls, [[dashboard, undefined]]);
+});
+
+test("hidden, ranking and explicitly disabled home wallet panels never supply transaction amounts", async () => {
+  const enabled = homepageWidget({ body: twinRow });
+  for (const text of [
+    `<template>${enabled}</template>`, `<section aria-hidden="true">${enabled}</section>`,
+    homepageWidget({ title: "TRANSACTION RANKING", body: twinRow }),
+    homepageWidget({ widgetClass: "LTR", body: twinRow }),
+    html.replace('"DisplayLiveTx":1', '"DisplayLiveTx":0') + enabled,
+    html.replace("var USER = null;", 'var USER = {"id":9};') + enabled,
+    enabled.replace("home-livetx", "archived-example"),
+  ]) {
+    const { read, calls } = scenario([{ text }]);
+    assert.equal(await read(dashboard), null);
+    assert.deepEqual(calls, [[dashboard, undefined]]);
+  }
+});
+
+test("a malformed withdrawal amount invalidates the new homepage snapshot even with a valid deposit", async () => {
+  const broken = twinRow.replace("RM25.88", "format changed");
+  await assert.rejects(renderedTableRead(homepageWidget({ body: twinRow + broken })));
+});
+
+test("recognizes a populated widget in a large homepage but never treats its bare shell or changed group labels as withdrawals", async () => {
+  const padding = "<!--" + ".".repeat(1280 * 1024) + "-->";
+  const large = padding + homepageWidget({ body: twinRow });
+  assert.deepEqual((await renderedTableRead(large)).map(row => row.amount), ["25.88"]);
+  await assert.rejects(renderedTableRead(homepageWidget({ body: "" })), /waiting for records/i);
+  assert.deepEqual(await renderedTableRead(homepageWidget({ body: depositOnlyRow })), []);
+  for (const text of [
+    homepageWidget({ columns: splitHeader.replace("WITHDRAW", "CASH IN"), body: twinRow }),
+    homepageWidget({ columns: splitHeader.replace("DEPOSIT", "WITHDRAW").replace('class="red">WITHDRAW', 'class="red">DEPOSIT'), body: twinRow }),
+  ]) assert.equal(await renderedTableRead(text), null);
+});
+
+test("only completed withdrawals count when a mixed widget supplies transaction states per cell", async () => {
+  const memberRow = (label, value) => twinRow.replace("60******123", `60******123 <small>${label}</small>`).replace("RM25.88", value);
+  const amountRow = (attrs, value) => twinRow.replace('class="amount">RM25.88', `${attrs}>${value}`);
+  const body = [
+    memberRow("PLAYER WITHDRAWAL · PENDING", "RM311.01"),
+    memberRow("PLAYER DEPOSIT", "RM311.02"),
+    amountRow('class="amount failed"', "RM311.03"),
+    amountRow('class="amount" data-status="failed"', "RM311.04"),
+    amountRow('class="amount" data-status="completed"', "RM56.05"),
+    twinRow.replace("deposit-member", 'deposit-member <small>PENDING</small>'),
+  ].join("");
+  const rows = await renderedTableRead(homepageWidget({ body }));
+  assert.deepEqual(rows.map(row => row.amount), ["56.05", "25.88"]);
+});

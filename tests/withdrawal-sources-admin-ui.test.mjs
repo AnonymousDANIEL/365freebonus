@@ -83,3 +83,13 @@ test("status updates preserve a typed URL and guard against another admin changi
   assert.equal(h.find("input").value, "https://other.example/");
   assert.ok(h.calls.every(c => c.path === "/api/admin/withdrawal-sources"));
 });
+
+
+test("the admin distinguishes a regional block from a confirmed empty public list", async t => {
+  const row = brand("one"), h = harness([{ ...row, status: "restricted" }]);
+  t.after(h.cleanup); await h.settle();
+  assert.ok(h.find("p", "这次未能读取提款列表"));
+  h.replace([{ ...row, status: "empty" }]); await h.refresh();
+  assert.ok(h.find("dd", "来源暂无提款记录"));
+  assert.throws(() => h.find("p", "这次未能读取提款列表"));
+});

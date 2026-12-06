@@ -4,6 +4,7 @@ import { normalizedWithdrawalAmount } from "./withdrawal-parser";
 import type { WithdrawalRecord } from "./withdrawal-types";
 
 const maxPage = 1024 * 1024;
+const maxHomepage = 4 * maxPage;
 const maxRows = 500;
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 const withdrawalLabel = /^(?:(?:live|recent|latest)\s+)?withdraw(?:al)?s?(?:\s+(?:history|list|records?))?$|^(?:(?:rekod|senarai) )?pengeluaran(?: (?:terkini|langsung))?$|^(?:实时|最新|最近)?(?:提款|提现)(?:记录|列表)?$/i;
@@ -108,16 +109,122 @@ function textOf(element: HTML.Element) {
 function children(element: HTML.ParentNode) {
   return element.childNodes.filter((node): node is HTML.Element => "tagName" in node && visible(node));
 }
+function sectionIsWithdrawal(label: string) {
+  return withdrawalLabel.test(label.trim()) || /^(?:(?:latest|recent|live) )?successful withdrawals?$/i.test(label.trim());
+}
+function titleCell(row?: HTML.Element) {
+  if (!row || row.parentNode?.nodeName !== "thead") return;
+  const cells = children(row);
+  return cells.length === 1 && /^(?:td|th)$/.test(cells[0].tagName)
+    && /^(?:[2-9]|1\d|20)$/.test(attribute(cells[0], "colspan") ?? "") ? cells[0] : undefined;
+}
 function labeledTable(table: HTML.Element, previous?: HTML.Element) {
   const labels = [attribute(table, "aria-label")];
-  const caption = children(table).find(child => child.tagName === "caption");
+  const sections = children(table);
+  const caption = sections.find(child => child.tagName === "caption");
   if (caption) labels.push(textOf(caption));
+  const head = sections.find(child => child.tagName === "thead");
+  const title = head && titleCell(children(head).find(child => child.tagName === "tr"));
+  if (title) labels.push(textOf(title));
   const explicit = labels.filter((value): value is string => value !== undefined);
-  if (explicit.length) return explicit.every(label => withdrawalLabel.test(label.trim()));
-  return !!previous && /^h[1-6]$/.test(previous.tagName) && withdrawalLabel.test(textOf(previous));
+  const preceding = previous && /^h[1-6]$/.test(previous.tagName) ? textOf(previous) : "";
+  if (/(?:demo|simulat|sample|ranking|pending|deposit|top[ -]?up|充值|存款)/i.test(preceding)) return false;
+  return explicit.length ? explicit.every(sectionIsWithdrawal) : sectionIsWithdrawal(preceding);
 }
 
-type Column = keyof PublicRow | "ignore";
+function hasClass(element: HTML.Element, name: string) {
+  return (attribute(element, "class") ?? "").split(/\s+/).includes(name);
+}
+
+function walletTable(table: HTML.Element): "live" | "unavailable" | null {
+  let home = false, ranking = false, nested = false;
+  for (let p = table.parentNode; p && "tagName" in p; p = p.parentNode) {
+    if (p.tagName === "table") nested = true;
+    if (attribute(p, "id") === "home-livetx") {
+      ranking ||= hasClass(p, "LTR"); // The wallet's transaction-ranking view.
+      home = true;
+    }
+    if (home && hasClass(p, "livetx-wrapper")) return ranking || nested ? "unavailable" : "live";
+  }
+  return null;
+}
+
+const depositLabel = /^(?:deposits?|top[ -]?ups?|充值|存款)$/i;
+const amountOnly = (value: string) => {
+  const money = moneyPattern.exec(value);
+  return money && (currencyCode(money[2]) || currencyCode(money[4]));
+};
+
+function directElements(node: HTML.ParentNode) {
+  return node.childNodes.filter((child): child is HTML.Element => "tagName" in child);
+}
+
+// Some skins append the payment state to the member label; never inspect the deposit-side
+// fields or provider name for a withdrawal's status when both transactions share one row.
+const nonWithdrawal = /(?:^|[^a-z])(?:deposits?|top[ _-]?ups?|pending|processing|failed|cancelled|canceled|declined|rejected|reversed|refunded|unpaid|unsettled|demo|sample|simulated)(?:$|[^a-z])|充值|存款|待处理|失败|取消/i;
+function excludedWithdrawal(row: HTML.Element, member: HTML.Element, amount: HTML.Element) {
+  if (nonWithdrawal.test(textOf(member))) return true;
+  const markers = ["class", "data-status", "data-state", "data-type", "data-transaction-type", "aria-label", "title"];
+  function marked(node: HTML.Element) {
+    return markers.some(key => nonWithdrawal.test(attribute(node, key) ?? ""));
+  }
+  if (marked(row)) return true;
+  for (const cell of [member, amount]) {
+    for (const node of walk(cell)) if ("tagName" in node && marked(node)) return true;
+  }
+  return false;
+}
+
+function walletRows(table: HTML.Element): WithdrawalRecord[] | null {
+  const sections = children(table);
+  const descriptions = [attribute(table, "aria-label"), ...sections.filter(node => node.tagName === "caption").map(textOf)];
+  if (descriptions.some(label => label !== undefined && !withdrawalLabel.test(label.trim()) && !/^live transactions?$/i.test(label.trim()))) return null;
+  const head = sections.find(node => node.tagName === "thead");
+  if (!head) return null;
+  const headRows = directElements(head).filter(node => node.tagName === "tr");
+  const title = headRows[0] && visible(headRows[0]) && children(headRows[0]).find(node => hasClass(node, "title"));
+  if (!title || /simulated|demo|ranking|pending|sample/i.test(textOf(title))) return null;
+  const labels = children(title).filter(node => hasClass(node, "list-type"));
+  if (labels.length !== 1) return null;
+  const heading = textOf(labels[0]);
+  const withdrawalOnly = withdrawalLabel.test(heading);
+  if (!withdrawalOnly && !/^live transactions?$/i.test(heading)) return null;
+  // The wallet's original table keeps both groups in the DOM. Themes can hide the deposit columns and the entire second header row with CSS.
+  const groups = headRows[1] ? directElements(headRows[1]) : [];
+  const combined = groups.length === 2 && attribute(groups[0], "colspan") === "2"
+    && attribute(groups[1], "colspan") === "3" && depositLabel.test(textOf(groups[0])) && typeWithdrawal.test(textOf(groups[1]));
+  if (!combined && (!withdrawalOnly || groups.some(node => depositLabel.test(textOf(node))))) return null;
+  const allRows = sections.filter(node => node.tagName === "tbody").flatMap(body => children(body).filter(row => row.tagName === "tr"));
+  // A trusted widget that is still loading should preserve the previous verified snapshot.
+  if (!allRows.length) throw new Error("Withdrawal widget is waiting for records");
+  if (allRows.length > maxRows) invalid();
+  const result: PublicRow[] = [];
+  for (const row of allRows) {
+    const cells = directElements(row);
+    if (cells.some(cell => cell.tagName !== "td" || attribute(cell, "colspan") || attribute(cell, "rowspan"))) invalid();
+    if (combined) {
+      if (cells.length !== 5) invalid();
+      const withdrawn = cells.slice(2);
+      if (withdrawn.every(cell => /^[-–—]$/.test(textOf(cell)))) continue;
+      if (!withdrawn.every(visible) || excludedWithdrawal(row, cells[2], cells[3])) continue;
+      if (!amountOnly(textOf(cells[3])) || amountOnly(textOf(cells[2])) || amountOnly(textOf(cells[4]))) invalid();
+      result.push({ amount: textOf(cells[3]) });
+    } else {
+      const shown = cells.filter(visible);
+      if (shown.length !== 3) invalid();
+      const memberLabel = textOf(shown[0]);
+      if (excludedWithdrawal(row, shown[0], shown[1])) continue;
+      // A withdrawal-only template can include a visible row label or render it through CSS beside a masked member.
+      const marked = /player\s+withdrawal\s*$/i.test(memberLabel);
+      if (!marked && !(hasClass(shown[1], "amount") && /[*•]{2,}/.test(memberLabel))) invalid();
+      if (!amountOnly(textOf(shown[1])) || amountOnly(memberLabel) || amountOnly(textOf(shown[2]))) invalid();
+      result.push({ amount: textOf(shown[1]) });
+    }
+  }
+  return records(result);
+}
+
+type Column = keyof PublicRow | "ignore" | "member";
 const knownColumns: Array<[Column, RegExp]> = [
   ["amount", /^(?:(?:withdrawal|withdraw|payout) )?amount$|^(?:jumlah(?: pengeluaran)?|提款金额|提现金额|金额)$/i],
   ["currency", /^(?:currency|mata wang|币种|货币)$/i],
@@ -125,31 +232,61 @@ const knownColumns: Array<[Column, RegExp]> = [
   ["type", /^(?:type|transaction type|jenis(?: transaksi)?|类型|交易类型)$/i],
   ["status", /^(?:status|payment status|withdrawal status|状态|提款状态)$/i],
   ["time", /^(?:time|date|date (?:and |& )?time|withdrawal (?:date|time)|paid at|masa|tarikh|时间|提款时间|日期)$/i],
-  ["ignore", /^(?:#|no\.?|member(?: id| name)?|user(?:name| id| name)?|player(?: id| name)?|name|bank(?: name)?|nama|ahli|pengguna|会员(?:名称)?|用户(?:名)?|银行)$/i],
+  ["member", /^(?:member(?: id| name)?|user(?:name| id| name)?|player(?: id| name)?|name|nama|ahli|pengguna|会员(?:名称)?|用户(?:名)?)$/i],
+  ["ignore", /^(?:#|no\.?|game(?: provider| studio| name)?|provider|bank(?: name)?|银行)$/i],
 ];
 
-function htmlRecords(body: string): WithdrawalRecord[] | null {
-  if (!/<table\b/i.test(body)) return null;
+// Some public homepages label the transaction in the member cell instead of providing column headers.
+function labeledPlayerRows(rows: HTML.Element[]): WithdrawalRecord[] {
+  const result: PublicRow[] = [];
+  for (const row of rows) {
+    const cells = directElements(row);
+    if (cells.length !== 3 || cells.some(cell => !visible(cell) || cell.tagName !== "td"
+      || attribute(cell, "colspan") || attribute(cell, "rowspan"))) invalid();
+    const [member, amount, game] = cells.map(textOf);
+    if (excludedWithdrawal(row, cells[0], cells[1]) || nonWithdrawal.test(game)) continue;
+    if (!/player\s+withdrawal\s*$/i.test(member) || /deposit|top[ -]?up|充值|存款/i.test(member)
+      || !amountOnly(amount) || amountOnly(game) || !game) invalid();
+    result.push({ amount });
+  }
+  return records(result);
+}
+
+function htmlRecords(body: string, widgetOnly = false): WithdrawalRecord[] | null {
+  const widgetMarkers = body.includes("home-livetx") && body.includes("livetx-wrapper");
+  if (body.length > maxHomepage || ((body.length > maxPage || widgetOnly) && !widgetMarkers) || !/<table\b/i.test(body)) return null;
   // Avoid giving the HTML tree builder documents dominated by arbitrarily deep or repeated markup.
   let tagCount = 0;
   for (let pos = body.indexOf("<"); pos >= 0; pos = body.indexOf("<", pos + 1)) {
     if (++tagCount > 12_000) return null;
   }
   let table: HTML.Element | undefined;
+  let widget: WithdrawalRecord[] | null = null;
   const previous = new WeakMap<HTML.ParentNode, HTML.Element>();
   for (const node of walk(parse(body))) {
     if (!("tagName" in node) || !node.parentNode) continue;
-    if (node.tagName === "table" && labeledTable(node, previous.get(node.parentNode))) {
-      if (table) return null;
-      table = node;
+    if (node.tagName === "table") {
+      const context = widgetMarkers ? walletTable(node) : null;
+      if (context === "live") {
+        const rows = walletRows(node);
+        if (rows !== null) {
+          if (widget !== null || table) return null;
+          widget = rows;
+        }
+      } else if (context === null && !widgetOnly && body.length <= maxPage && labeledTable(node, previous.get(node.parentNode))) {
+        if (table || widget !== null) return null;
+        table = node;
+      }
     }
     previous.set(node.parentNode, node);
   }
-  if (!table) return null;
+  if (widget !== null || !table) return widget;
   const rows = children(table).filter(section => ["thead", "tbody"].includes(section.tagName))
     .flatMap(section => children(section).filter(row => row.tagName === "tr"));
+  if (titleCell(rows[0])) rows.shift();
   if (!rows.length || rows.length > maxRows + 1) invalid();
   const header = children(rows[0]);
+  if (header.every(cell => cell.tagName === "td")) return labeledPlayerRows(rows);
   if (!header.length || header.length > 20 || header.some(cell => cell.tagName !== "th" || attribute(cell, "colspan") || attribute(cell, "rowspan"))) invalid();
   let defaultCurrency: string | undefined;
   const columns = header.map(cell => {
@@ -160,26 +297,34 @@ function htmlRecords(body: string): WithdrawalRecord[] | null {
     if (match) defaultCurrency = match[2];
     return column;
   });
-  const dataColumns = columns.filter(column => column !== "ignore");
+  const dataColumns = columns.filter(column => column !== "ignore" && column !== "member");
   if (!dataColumns.includes("amount") || new Set(dataColumns).size !== dataColumns.length) invalid();
-  return records(rows.slice(1).map(row => {
+  const amountIndex = columns.indexOf("amount");
+  return records(rows.slice(1).flatMap(row => {
     const cells = children(row);
     if (cells.length !== columns.length || cells.some(cell => cell.tagName !== "td" || attribute(cell, "colspan") || attribute(cell, "rowspan"))) invalid();
+    const amount = cells[amountIndex];
+    const members = cells.filter((_, i) => columns[i] === "member");
+    if ((members.length ? members : [amount]).some(member => excludedWithdrawal(row, member, amount))) return [];
     const value: PublicRow = {};
     cells.forEach((cell, i) => {
       const column = columns[i];
-      if (column === "ignore") return;
+      if (column === "ignore" || column === "member") return;
       const stamp = column === "time" ? children(cell).find(node => node.tagName === "time") : undefined;
       value[column] = stamp ? attribute(stamp, "datetime") ?? textOf(cell) : textOf(cell);
     });
-    return value;
+    return [value];
   }), defaultCurrency);
+}
+
+/** Read only the visible wallet widget on an already fetched public homepage. */
+export function parseHomepageWithdrawalWidget(body: string): WithdrawalRecord[] | null {
+  return htmlRecords(body, true);
 }
 
 /** A null page has no verified public list. An identified list with ambiguous rows fails the refresh. */
 export function parsePublicWithdrawalPage(body: string, contentType: string): WithdrawalRecord[] | null {
-  if (body.length > maxPage) return null;
-  if (contentType === "application/json" || /^application\/[\w.-]+\+json$/.test(contentType)) return jsonRecords(body);
+  if (contentType === "application/json" || /^application\/[\w.-]+\+json$/.test(contentType)) return body.length <= maxPage ? jsonRecords(body) : null;
   if (contentType === "text/html" || contentType === "application/xhtml+xml") return htmlRecords(body);
   return null;
 }

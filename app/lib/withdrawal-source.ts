@@ -1,6 +1,6 @@
 import { fetchWithdrawalSource } from "./withdrawal-fetch";
-import { discoverWalletWithdrawalSource, parseWalletWithdrawals } from "./withdrawal-parser";
-import { parsePublicWithdrawalPage } from "./withdrawal-page";
+import { identifyWalletWithdrawalSource, parseWalletWithdrawals, walletScriptPath } from "./withdrawal-parser";
+import { parseHomepageWithdrawalWidget, parsePublicWithdrawalPage } from "./withdrawal-page";
 import type { WithdrawalRecord } from "./withdrawal-types";
 
 const DISCOVERY_MS = 5 * 60_000;
@@ -57,11 +57,15 @@ export function createWithdrawalReader(read = fetchWithdrawalSource, now = Date.
         throw new WithdrawalRegionRestrictedError("Withdrawal source restricts this region");
       }
       const html = ["text/html", "application/xhtml+xml"].includes(home.contentType);
-      const detected = html ? discoverWalletWithdrawalSource(home.text) : null;
+      const detected = html ? identifyWalletWithdrawalSource(home.text) : null;
+      if (detected === "unavailable") {
+        report?.(page.hostname, "public withdrawal widget unavailable");
+        return null;
+      }
       if (!detected) {
-        // Wallet configuration controls whether its live feed is enabled. Do not reinterpret its page as a generic table.
-        const rows = html && home.text.includes("cdn.vefrop.com/mobile/wallet/app.js")
-          ? null : parsePublicWithdrawalPage(home.text, home.contentType);
+        // A homepage can publish the rendered widget without its wallet configuration.
+        const rows = html && home.text.includes(walletScriptPath)
+          ? parseHomepageWithdrawalWidget(home.text) : parsePublicWithdrawalPage(home.text, home.contentType);
         if (rows === null) report?.(page.hostname, "public withdrawals not found");
         else report?.(page.hostname, rows.length ? "withdrawals available" : "verified empty");
         return rows;

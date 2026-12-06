@@ -51,38 +51,51 @@ function showsLiveWidget(template: string): boolean {
   return false;
 }
 
-export function discoverWalletWithdrawalSource(html: string): { merchantId: string; currency: string } | null {
-  if (html.length > 4 * 1024 * 1024 || html.includes("liveStatURL")) return null;
+type WalletSource = { merchantId: string; currency: string };
+export const walletScriptPath = "cdn.vefrop.com/mobile/wallet/app.js";
+
+/** Distinguish an absent bootstrap from a configured wallet that must stay hidden. */
+export function identifyWalletWithdrawalSource(html: string): WalletSource | "unavailable" | null {
+  if (!html.includes(walletScriptPath)) return null;
+  if (html.length > 4 * 1024 * 1024 || html.includes("liveStatURL")) return "unavailable";
+  let foundSettings = false;
   for (const tag of walletTags(html)) {
-    if (tag.name !== "script" || tag.attributes.trim() !== "") continue;
+    if (tag.name !== "script") continue;
     const script = tag.content;
-    if (!walletLoader.test(script) || setting(script, "USER") !== null) continue;
+    if (/^[ \t]*var (?:USER|CONFIG|MERCHANTID|THEME)[ \t]*=/m.test(script)) foundSettings = true;
+    if (!walletLoader.test(script)) continue;
+    if (tag.attributes.trim() !== "" || setting(script, "USER") !== null) return "unavailable";
     const rawId = setting(script, "MERCHANTID");
     const currency = setting(script, "CURRENCY");
     const config = setting(script, "CONFIG");
     const theme = setting(script, "THEME");
     if ((typeof rawId !== "number" && typeof rawId !== "string") || !/^[1-9]\d{0,11}$/.test(String(rawId))
       || typeof currency !== "string" || !currencies.has(currency) || !object(config) || !object(theme)
-      || !enabledFlags.has(config.DisplayLiveTx)) return null;
+      || !enabledFlags.has(config.DisplayLiveTx)) return "unavailable";
 
     // The app selects a separate ranking endpoint when this nested setting is enabled.
     let settings: unknown = config.Config;
     if (typeof settings === "string") {
-      try { settings = JSON.parse(settings); } catch { return null; }
+      try { settings = JSON.parse(settings); } catch { return "unavailable"; }
     }
-    if (!object(settings) || !inactiveRanking.has(settings.LiveTxRanking)) return null;
+    if (!object(settings) || !inactiveRanking.has(settings.LiveTxRanking)) return "unavailable";
 
     // Custom home layouts decide whether the live widget is actually visible.
-    if (!object(theme.layout)) return null;
+    if (!object(theme.layout)) return "unavailable";
     const home = theme.layout.Home;
     if (home != null) {
-      if (!object(home)) return null;
+      if (!object(home)) return "unavailable";
       const template = home.html;
-      if (template != null && template !== "" && (typeof template !== "string" || !showsLiveWidget(template))) return null;
+      if (template != null && template !== "" && (typeof template !== "string" || !showsLiveWidget(template))) return "unavailable";
     }
     return { merchantId: String(rawId), currency };
   }
-  return null;
+  return foundSettings ? "unavailable" : null;
+}
+
+export function discoverWalletWithdrawalSource(html: string): WalletSource | null {
+  const source = identifyWalletWithdrawalSource(html);
+  return source === "unavailable" ? null : source;
 }
 
 export function normalizedWithdrawalAmount(raw: unknown): string | null {

@@ -96,7 +96,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
     <div className="cms-settings-panel">
       <div>
         <h2 id="cms-withdrawal-sources-title">提款来源网址</h2>
-        <p>选择已上架的品牌，填写公开展示提款记录的网页地址。</p>
+        <p>提款记录显示在品牌主页时，直接使用主页网址即可。留空时使用品牌原有网址。如果记录显示在其他公开页面，可以填入该页网址。</p>
         <button type="button" className="cms-secondary" disabled={refreshing || saving} onClick={() => void refresh()}>
           <RefreshCw size={15} className={refreshing ? "cms-spin" : undefined} />刷新状态
         </button>
@@ -118,6 +118,7 @@ export default function WithdrawalSourcesSettings({ request, signInPath }: { req
           <div><dt>提款记录</dt><dd>{source.recordCount} 条</dd></div>
           <div><dt>最近检查（MYT）</dt><dd>{source.checkedAt === null ? "尚未检查" : dateFormat.format(source.checkedAt)}</dd></div>
         </dl>
+        {source.status === "restricted" && <p>品牌网站限制了服务器所在地区的访问。这次未能读取提款列表，无法判断品牌是否有提款。</p>}
         <label>自定义提款来源网址
           <input type="url" inputMode="url" maxLength={2048} autoComplete="off" spellCheck={false} disabled={saving}
             value={url} placeholder="https://…" onChange={event => {
